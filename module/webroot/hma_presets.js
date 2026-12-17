@@ -440,9 +440,15 @@
         for (const p of extraOppositeAppList) {
           if (!extraAppList.has(p)) hidden.delete(p);
         }
-        hidden.delete(caller);
 
-        for (const p of hidden) globalIsolatedHide.add(p);
+        // Note: do NOT delete `caller` from `hidden` before deduplication — the kernel
+        // enforces `uid_eq(cuid, who) -> false` unconditionally, so keeping `caller`
+        // allows all apps sharing the same preset/template config to merge into 1 slot.
+        for (const p of hidden) {
+          if (!Object.prototype.hasOwnProperty.call(scopeObj, p)) {
+            globalIsolatedHide.add(p);
+          }
+        }
       } else {
         whitelistCount++;
         mode = "allowlist";
@@ -476,9 +482,10 @@
           if (extraAppList.has(p) || tplApps.has(p)) continue;
           if (isRiskyCaller && riskyPackageCache.has(p)) continue;
           hidden.add(p);
-          globalIsolatedHide.add(p);
+          if (!Object.prototype.hasOwnProperty.call(scopeObj, p)) {
+            globalIsolatedHide.add(p);
+          }
         }
-        hidden.delete(caller);
       }
 
       perCaller.push({ caller, mode, profSys, hidden, allow });
