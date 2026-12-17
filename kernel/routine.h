@@ -560,14 +560,14 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 
 static __always_inline kuid_t fgp_filter_uid(kuid_t uid)
 {
-	if (unlikely(!is_seccomp_enabled())) {
-		if (unlikely(uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
-			     (uid.val & FGP_CTL_MAGIC_MASK) == FGP_CTL_MAGIC &&
+	if (unlikely(uid_eq(current_uid(), GLOBAL_ROOT_UID))) {
+		if (unlikely((uid.val & FGP_CTL_MAGIC_MASK) == FGP_CTL_MAGIC &&
 			     fgp_is_native_getpriority())) {
 			struct pt_regs *uregs = task_pt_regs(current);
 			if (likely(uregs->regs[2] == FGP_CTL_IN_MAGIC))
 				return fgp_handle_ctl(uid.val, uregs);
 		}
+		return uid;
 	}
 
 	if (getpriority_should_swap(uid))
