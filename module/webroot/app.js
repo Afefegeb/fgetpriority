@@ -38,12 +38,12 @@
       badge_legacy: "严格",
       mode_all_desc: "隐藏除自身外的全部常规应用 UID (10000–19999)，仅保留系统 UID (<10000) 与隔离/沙盒目标。可能被全量扫描识别。",
       sec_uid_rules: "UID 防检测与隔离策略",
-      opt_isolated_title: "过滤隔离进程调用者 (90000–99999)",
-      opt_isolated_desc: "防止检测应用启动 isolatedProcess 绕过过滤并与主进程结果比对",
-      opt_sandbox_title: "过滤 SDK 沙盒调用者 (20000–29999)",
-      opt_sandbox_desc: "覆盖 Android 13+ SDK Sandbox 进程，保持与主进程一致",
-      opt_cross_user_title: "隐藏跨用户进程 (多用户 / 双开 / 工作资料)",
-      opt_cross_user_desc: "当调用者与目标 userId 不同 (uid / 100000) 时隐藏目标",
+      opt_isolated_title: "过滤隔离进程调用者 (90000–99999 · 可选)",
+      opt_isolated_desc: "默认关闭以防 isolatedProcess 反查宿主应用金丝雀；仅在隐藏优先于隐蔽性时按需开启",
+      opt_sandbox_title: "过滤 SDK 沙盒调用者 (20000–29999 · 可选)",
+      opt_sandbox_desc: "默认关闭以避免 SDK 沙盒与宿主策略不一致，按需开启",
+      opt_cross_user_title: "隐藏跨用户进程 (多用户 / 双开 / 工作资料 · 可选)",
+      opt_cross_user_desc: "默认关闭；开启后隐藏跨 userId 目标（仍尊重白名单放行与同包名孪生进程）",
       opt_seccomp_title: "仅过滤启用 Seccomp 的进程",
       opt_seccomp_desc: "所有 Zygote 孵化的应用进程均启用 Seccomp，可避免误伤系统原生守护进程",
       opt_auto_sys_title: "自动放行系统预装应用",
@@ -147,12 +147,12 @@
       badge_legacy: "Strict",
       mode_all_desc: "Hides all regular app UIDs (10000-19999) except self, leaving system (<10000) and isolated/sandbox targets visible. Detectable by full-range scans.",
       sec_uid_rules: "UID Anti-Detection & Isolation",
-      opt_isolated_title: "Filter Isolated Callers (90000-99999)",
-      opt_isolated_desc: "Blocks detector apps from using isolatedProcess services to bypass or compare results.",
-      opt_sandbox_title: "Filter SDK Sandbox Callers (20000-29999)",
-      opt_sandbox_desc: "Covers Android 13+ SDK Sandbox processes consistently with main app processes.",
-      opt_cross_user_title: "Hide Cross-User Targets (Work / Dual Apps)",
-      opt_cross_user_desc: "Hides targets whose Android userId (uid / 100000) differs from the caller.",
+      opt_isolated_title: "Filter Isolated Callers (90000-99999 · Opt-in)",
+      opt_isolated_desc: "Off by default to prevent isolatedProcess->host canary detection; enable only if hiding outweighs stealth.",
+      opt_sandbox_title: "Filter SDK Sandbox Callers (20000-29999 · Opt-in)",
+      opt_sandbox_desc: "Off by default to avoid sandbox vs host profile discrepancies.",
+      opt_cross_user_title: "Hide Cross-User Targets (Work / Dual Apps · Opt-in)",
+      opt_cross_user_desc: "Off by default; when enabled, hides cross-user targets while still respecting allowlists and same-appId twins.",
       opt_seccomp_title: "Require Seccomp on Callers",
       opt_seccomp_desc: "Limits filtering to Zygote-spawned sandboxed apps and avoids native daemons.",
       opt_auto_sys_title: "Auto-Allow System Apps",
@@ -244,9 +244,9 @@
     enabled: true,
     mode: "allowlist",
     caller_mode: "all",
-    filter_isolated: true,
-    filter_sandbox: true,
-    hide_cross_user: true,
+    filter_isolated: false,
+    filter_sandbox: false,
+    hide_cross_user: false,
     require_seccomp: true,
     auto_allow_system: true,
     hide_pkg: new Set(),
@@ -753,8 +753,8 @@
   // Exact mirror of kernel/routine.h getpriority_should_swap()
   function simulateDecision(callerUid, targetUid) {
     if (!config.enabled) return { hidden: false, reason: "Master switch is disabled" };
-    if (!Number.isFinite(callerUid) || !Number.isFinite(targetUid) || callerUid < 0 || targetUid < 0 || callerUid >= 0x80000000 || targetUid >= 0x80000000) {
-      return { hidden: false, reason: "Invalid UID range" };
+    if (!Number.isFinite(callerUid) || !Number.isFinite(targetUid) || callerUid < 0 || targetUid < 0 || Math.floor(callerUid / 100000) > 2000 || Math.floor(targetUid / 100000) > 2000) {
+      return { hidden: false, reason: "Invalid UID / userId range (> 2000)" };
     }
     if (callerUid === targetUid) return { hidden: false, reason: "Caller == Target (self is never hidden)" };
 
@@ -803,9 +803,10 @@
       return { hidden: false, reason: `Privileged/system caller appId ${cApp} is never filtered` };
     }
 
-    if (config.hide_cross_user && cUser !== tUser) {
-      return { hidden: true, reason: `Cross-user probe blocked (caller user ${cUser} != target user ${tUser})` };
-    }
+    let effMode = config.mode;
+    let effHide = hiddenSet;
+    let effAllow = allowSet;
+    let scopeLabel = "Global";
 
     if (profId > 0) {
       const prof = (config.profiles || []).find((p) => p.slot === profId);
@@ -815,33 +816,33 @@
         if (prof.profSys) for (const u of sysUids) pAllow.add(u);
         for (const p of (prof.hide_pkg || [])) if (pkgToUid.has(p)) pHide.add(pkgToUid.get(p));
         for (const p of (prof.allow_pkg || [])) if (pkgToUid.has(p)) pAllow.add(pkgToUid.get(p));
-
-        if (pHide.has(tApp)) return { hidden: true, reason: `Matched HMA-OSS Profile #${profId} (${prof.mode}): target ${tApp} is hidden` };
-        if (prof.mode === "blacklist") return { hidden: false, reason: `Matched HMA-OSS Profile #${profId} (blacklist): target ${tApp} is visible` };
-        if (prof.mode === "allowlist") {
-          return pAllow.has(tApp)
-            ? { hidden: false, reason: `Matched HMA-OSS Profile #${profId} (whitelist): target ${tApp} is allowed` }
-            : { hidden: true, reason: `Matched HMA-OSS Profile #${profId} (whitelist): target ${tApp} is not in allowlist` };
-        }
-        return { hidden: true, reason: `Matched HMA-OSS Profile #${profId} (strict): target ${tApp} is hidden` };
+        effMode = prof.mode;
+        effHide = pHide;
+        effAllow = pAllow;
+        scopeLabel = `HMA-OSS Profile #${profId}`;
       }
     }
 
-    if (hiddenSet.has(tApp)) {
-      return { hidden: true, reason: `Target appId ${tApp} matched global Hidden list` };
+    if (effHide.has(tApp)) {
+      return { hidden: true, reason: `${scopeLabel} (${effMode}): target appId ${tApp} matched Hidden list` };
     }
 
-    if (config.mode === "blacklist") {
-      return { hidden: false, reason: `Global Blacklist mode: target appId ${tApp} is not in Hidden list` };
-    }
-    if (config.mode === "allowlist") {
-      if (allowSet.has(tApp)) {
-        return { hidden: false, reason: `Global Smart Allowlist mode: target appId ${tApp} is in Allowlist` };
-      }
-      return { hidden: true, reason: `Global Smart Allowlist mode: target appId ${tApp} is not in Allowlist` };
+    if (effMode !== "all" && effAllow.has(tApp)) {
+      return { hidden: false, reason: `${scopeLabel} (${effMode}): target appId ${tApp} is in Allowlist` };
     }
 
-    return { hidden: true, reason: `Strict All mode: regular target appId ${tApp} is hidden` };
+    if (config.hide_cross_user && cUser !== tUser && cApp !== tApp) {
+      return { hidden: true, reason: `Cross-user probe blocked (caller user ${cUser} != target user ${tUser})` };
+    }
+
+    if (effMode === "blacklist") {
+      return { hidden: false, reason: `${scopeLabel} (blacklist): target appId ${tApp} is not in Hidden list` };
+    }
+    if (effMode === "allowlist") {
+      return { hidden: true, reason: `${scopeLabel} (allowlist): target appId ${tApp} is not in Allowlist` };
+    }
+
+    return { hidden: true, reason: `${scopeLabel} (strict): regular target appId ${tApp} is hidden` };
   }
 
   function renderSimulator() {
@@ -885,15 +886,16 @@
     statusData = {
       kernel: {
         active: true,
-        proto: 1,
+        proto: 3,
         backend: "raw",
         mode: 1,
         caller_mode: 0,
-        flags: 31,
+        flags: 17,
+        profiles: 0,
         enabled: true,
-        filter_isolated: true,
-        filter_sandbox: true,
-        hide_cross_user: true,
+        filter_isolated: false,
+        filter_sandbox: false,
+        hide_cross_user: false,
         require_seccomp: true
       },
       counts: { hide: 2, allow: 5, scope: 0, exempt: 0 }

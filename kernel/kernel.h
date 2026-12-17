@@ -49,6 +49,7 @@
 #include <linux/stop_machine.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>

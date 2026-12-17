@@ -174,33 +174,33 @@
         <div class="card list-card">
           <div class="toggle-row">
             <div class="toggle-info">
-              <div class="toggle-title" data-i18n="opt_isolated_title">过滤隔离进程调用者 (90000–99999)</div>
-              <div class="toggle-desc" data-i18n="opt_isolated_desc">防止检测应用启动 isolatedProcess 绕过过滤并与主进程结果比对</div>
+              <div class="toggle-title" data-i18n="opt_isolated_title">过滤隔离进程调用者 (90000–99999 · 可选)</div>
+              <div class="toggle-desc" data-i18n="opt_isolated_desc">默认关闭以防 isolatedProcess 反查宿主应用金丝雀；仅在隐藏优先于隐蔽性时按需开启</div>
             </div>
             <label class="switch">
-              <input type="checkbox" id="optFilterIsolated" checked />
+              <input type="checkbox" id="optFilterIsolated" />
               <span class="slider"></span>
             </label>
           </div>
 
           <div class="toggle-row">
             <div class="toggle-info">
-              <div class="toggle-title" data-i18n="opt_sandbox_title">过滤 SDK 沙盒调用者 (20000–29999)</div>
-              <div class="toggle-desc" data-i18n="opt_sandbox_desc">覆盖 Android 13+ SDK Sandbox 进程，保持与主进程一致</div>
+              <div class="toggle-title" data-i18n="opt_sandbox_title">过滤 SDK 沙盒调用者 (20000–29999 · 可选)</div>
+              <div class="toggle-desc" data-i18n="opt_sandbox_desc">默认关闭以避免 SDK 沙盒与宿主策略不一致，按需开启</div>
             </div>
             <label class="switch">
-              <input type="checkbox" id="optFilterSandbox" checked />
+              <input type="checkbox" id="optFilterSandbox" />
               <span class="slider"></span>
             </label>
           </div>
 
           <div class="toggle-row">
             <div class="toggle-info">
-              <div class="toggle-title" data-i18n="opt_cross_user_title">隐藏跨用户进程 (多用户 / 双开 / 工作资料)</div>
-              <div class="toggle-desc" data-i18n="opt_cross_user_desc">当调用者与目标 userId 不同 (uid / 100000) 时隐藏目标</div>
+              <div class="toggle-title" data-i18n="opt_cross_user_title">隐藏跨用户进程 (多用户 / 双开 / 工作资料 · 可选)</div>
+              <div class="toggle-desc" data-i18n="opt_cross_user_desc">默认关闭；开启后隐藏跨 userId 目标（仍尊重白名单放行与同包名孪生进程）</div>
             </div>
             <label class="switch">
-              <input type="checkbox" id="optHideCrossUser" checked />
+              <input type="checkbox" id="optHideCrossUser" />
               <span class="slider"></span>
             </label>
           </div>

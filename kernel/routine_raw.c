@@ -64,8 +64,28 @@ static const char *const priority_syscalls[] = {
 #endif
 };
 
-static uintptr_t patched_callsites[ARRAY_SIZE(priority_syscalls)];
-static size_t patched_callsite_sizes[ARRAY_SIZE(priority_syscalls)];
+/*
+ * On mainline/GKI ARM64 kernels, 32-bit compat entries for getpriority/setpriority/
+ * ioprio_set/ioprio_get dispatch directly to __arm64_sys_*. Probe optional compat
+ * wrapper symbols as well in case a custom/vendor kernel emits separate wrappers.
+ */
+static const char *const compat_priority_syscalls[] = {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
+	"__arm64_compat_sys_getpriority",
+	"__arm64_compat_sys_setpriority",
+	"__arm64_compat_sys_ioprio_set",
+	"__arm64_compat_sys_ioprio_get",
+#else
+	"compat_sys_getpriority",
+	"compat_sys_setpriority",
+	"compat_sys_ioprio_set",
+	"compat_sys_ioprio_get",
+#endif
+};
+
+#define MAX_PATCHED_CALLSITES (ARRAY_SIZE(priority_syscalls) + ARRAY_SIZE(compat_priority_syscalls))
+static uintptr_t patched_callsites[MAX_PATCHED_CALLSITES];
+static size_t patched_callsite_sizes[MAX_PATCHED_CALLSITES];
 static unsigned int patched_callsite_count = 0;
 
 static void getpriority_hook_rollback(uintptr_t find_user_addr)
@@ -118,6 +138,26 @@ static __init int getpriority_hook_init(void)
 		ret = arm64_b_or_bl_patch(callsite, sz, symbol_addr, hook_addr);
 		if (ret) {
 			pr_info("%s: patch %s failed: %d\n", __func__, priority_syscalls[i], ret);
+			getpriority_hook_rollback(symbol_addr);
+			return ret;
+		}
+
+		patched_callsites[patched_callsite_count] = callsite;
+		patched_callsite_sizes[patched_callsite_count] = sz;
+		patched_callsite_count++;
+	}
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(compat_priority_syscalls); i++) {
+		uintptr_t callsite = kallsyms_lookup_name(compat_priority_syscalls[i]);
+		if (!callsite)
+			continue;
+
+		size_t sz = get_ksym_size(callsite, estimate_sz);
+		ret = arm64_b_or_bl_patch(callsite, sz, symbol_addr, hook_addr);
+		if (ret == -ENOENT)
+			continue;
+		if (ret) {
+			pr_info("%s: patch compat %s failed: %d\n", __func__, compat_priority_syscalls[i], ret);
 			getpriority_hook_rollback(symbol_addr);
 			return ret;
 		}

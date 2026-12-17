@@ -3,10 +3,12 @@
  * fgpctl - Freestanding ARM64 control utility for fgetpriority kernel module.
  *
  * Communicates with fgetpriority.ko over the stealth root-only getpriority
- * control protocol so no /proc, /sys, or /dev node needs to be exposed.
+ * control protocol (reply via x2, explicit profile slot via x3, atomic
+ * double-buffered shadow transactions) so no /proc, /sys, or /dev node is
+ * exposed and no temporary hide-all window occurs during apply.
  *
  * Build (no libc/NDK required):
- *   clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -Os \
+ *   clang --target=aarch64-linux-gnu -fuse-ld=lld -ffreestanding -nostdlib -static -Os \
  *     -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables \
  *     -fno-unwind-tables -Wl,--build-id=none -o fgpctl tools/fgpctl.c
  */
@@ -42,43 +44,43 @@ typedef unsigned long size_t;
 #define FGP_FLAG_REQUIRE_SECCOMP (1U << 4)
 
 #define FGP_CTL_MAGIC            0xF6900000U
-#define FGP_PROTO_VERSION        2U
+#define FGP_CTL_IN_MAGIC         0x000000005A5A0000ULL
+#define FGP_CTL_ACK_MAGIC        0xA5A5000000000000ULL
+#define FGP_CTL_NACK_MAGIC       0xDEAD000000000000ULL
+#define FGP_CTL_RES_MASK         0xFFFFFFFF00000000ULL
+#define FGP_PROTO_VERSION        3U
 #define FGP_MAX_PROFILES         32U
 
 #define FGP_OP_PING              0x0U
 #define FGP_OP_GET_STATUS        0x1U
-#define FGP_OP_RESET             0x2U
-#define FGP_OP_SET_MODE          0x3U
-#define FGP_OP_SET_CALLER_MODE   0x4U
-#define FGP_OP_SET_FLAGS         0x5U
-#define FGP_OP_HIDE_ADD          0x6U
-#define FGP_OP_HIDE_DEL          0x7U
-#define FGP_OP_HIDE_CLEAR        0x8U
-#define FGP_OP_ALLOW_ADD         0x9U
-#define FGP_OP_ALLOW_DEL         0xAU
-#define FGP_OP_ALLOW_CLEAR       0xBU
-#define FGP_OP_SCOPE_ADD         0xCU
-#define FGP_OP_SCOPE_DEL         0xDU
-#define FGP_OP_SCOPE_CLEAR       0xEU
-#define FGP_OP_EXEMPT_CTL        0xFU
+#define FGP_OP_TX_BEGIN          0x2U
+#define FGP_OP_TX_COMMIT         0x3U
+#define FGP_OP_SET_MODE          0x4U
+#define FGP_OP_SET_CALLER_MODE   0x5U
+#define FGP_OP_SET_FLAGS         0x6U
+#define FGP_OP_HIDE_ADD          0x7U
+#define FGP_OP_HIDE_DEL          0x8U
+#define FGP_OP_HIDE_CLEAR        0x9U
+#define FGP_OP_ALLOW_ADD         0xAU
+#define FGP_OP_ALLOW_DEL         0xBU
+#define FGP_OP_ALLOW_CLEAR       0xCU
+#define FGP_OP_SCOPE_CTL         0xDU
+#define FGP_OP_EXEMPT_CTL        0xEU
+#define FGP_OP_RESET_COMMIT      0xFU
 
-#define FGP_MODE_SELECT_PROFILE  0x0100U
+#define FGP_TX_BEGIN_ZERO        0U
+#define FGP_TX_BEGIN_CLONE       1U
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
 
-#define FGP_STAT_BACKEND_RAW     0x0001U
-#define FGP_STAT_BACKEND_KPROBE  0x0002U
-#define FGP_STAT_FLAG_BASE       0x0010U
-#define FGP_STAT_MODE_BASE       0x0020U
-#define FGP_STAT_CMODE_BASE      0x0030U
-#define FGP_STAT_PROF_BASE       0x0040U
+#define FGP_STAT_PACKED          0x0000U
 #define FGP_STAT_HIDE_BASE       0x4000U
 #define FGP_STAT_ALLOW_BASE      0x8000U
 #define FGP_STAT_SCOPE_BASE      0xC000U
 
-#define FGP_EXEMPT_SUBOP_CLEAR   0U
-#define FGP_EXEMPT_SUBOP_ADD     1U
-#define FGP_EXEMPT_SUBOP_DEL     2U
-#define FGP_EXEMPT_SUBOP_TEST    3U
+#define FGP_SUBOP_CLEAR          0U
+#define FGP_SUBOP_ADD            1U
+#define FGP_SUBOP_DEL            2U
+#define FGP_SUBOP_TEST           3U
 
 #define PRIO_USER                2
 #define IOPRIO_WHO_USER          3
@@ -132,6 +134,21 @@ static inline long sys_call4(long nr, long a0, long a1, long a2, long a3)
 	register long x3 __asm__("x3") = a3;
 	__asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
 	return x0;
+}
+
+static uint64_t raw_ctl_call(uint32_t cmd, uint32_t slot)
+{
+	register long x8 __asm__("x8") = SYS_getpriority;
+	register long x0 __asm__("x0") = PRIO_USER;
+	register long x1 __asm__("x1") = (long)(uint64_t)cmd;
+	register uint64_t x2 __asm__("x2") = FGP_CTL_IN_MAGIC;
+	register uint64_t x3 __asm__("x3") = (uint64_t)slot;
+
+	__asm__ volatile("svc #0"
+			 : "+r"(x0), "+r"(x2)
+			 : "r"(x8), "r"(x1), "r"(x3)
+			 : "memory");
+	return x2;
 }
 
 static long raw_getpriority(int which, uint32_t who)
@@ -190,6 +207,7 @@ void *memcpy(void *dst, const void *src, size_t n)
 
 #else /* FGPCTL_HOST_TEST */
 
+extern uint64_t raw_ctl_call(uint32_t cmd, uint32_t slot);
 extern long raw_getpriority(int which, uint32_t who);
 extern long raw_ioprio_get(int which, uint32_t who);
 extern long raw_open_ro(const char *path);
@@ -287,10 +305,19 @@ static uint32_t make_ctl_cmd(uint32_t op, uint32_t arg)
 	return FGP_CTL_MAGIC | ((op & 0xFU) << 16) | (arg & 0xFFFFU);
 }
 
-static int send_ctl(uint32_t op, uint32_t arg)
+static int send_ctl_val(uint32_t op, uint32_t arg, uint32_t slot, uint32_t *val_out)
 {
-	long ret = raw_getpriority(PRIO_USER, make_ctl_cmd(op, arg));
-	return ret > 0 ? 1 : 0;
+	uint64_t reply = raw_ctl_call(make_ctl_cmd(op, arg), slot);
+	if ((reply & FGP_CTL_RES_MASK) != FGP_CTL_ACK_MAGIC)
+		return 0;
+	if (val_out)
+		*val_out = (uint32_t)(reply & 0xFFFFFFFFULL);
+	return 1;
+}
+
+static int send_ctl(uint32_t op, uint32_t arg, uint32_t slot)
+{
+	return send_ctl_val(op, arg, slot, NULL);
 }
 
 static int parse_mode(const char *s, uint32_t *out)
@@ -332,26 +359,47 @@ static int normalize_appid(uint32_t uid, uint32_t *appid_out)
 	return 0;
 }
 
-static int cmd_list_op(const char *list_name, const char *action, const char *arg)
+static int list_op_exec(const char *list_name, const char *action, const char *arg, uint32_t slot, int atomic_wrap)
 {
 	uint32_t appid = 0;
+	int is_test = (c_strcmp(action, "test") == 0);
 
-	if (c_strcmp(list_name, "exempt") == 0) {
-		if (c_strcmp(action, "clear") == 0)
-			return send_ctl(FGP_OP_EXEMPT_CTL, FGP_EXEMPT_SUBOP_CLEAR << 14) ? 0 : 1;
-		if (!arg || parse_u32(arg, &appid) != 0 || normalize_appid(appid, &appid) != 0)
-			return 2;
-		uint32_t idx = appid - MIN_APP_PROCESS_UID;
-		if (c_strcmp(action, "add") == 0)
-			return send_ctl(FGP_OP_EXEMPT_CTL, (FGP_EXEMPT_SUBOP_ADD << 14) | idx) ? 0 : 1;
-		if (c_strcmp(action, "del") == 0)
-			return send_ctl(FGP_OP_EXEMPT_CTL, (FGP_EXEMPT_SUBOP_DEL << 14) | idx) ? 0 : 1;
-		if (c_strcmp(action, "test") == 0) {
-			int hit = send_ctl(FGP_OP_EXEMPT_CTL, (FGP_EXEMPT_SUBOP_TEST << 14) | idx);
+	if (c_strcmp(list_name, "scope") == 0 || c_strcmp(list_name, "exempt") == 0) {
+		uint32_t op = (c_strcmp(list_name, "scope") == 0) ? FGP_OP_SCOPE_CTL : FGP_OP_EXEMPT_CTL;
+		uint32_t subop = 0;
+		uint32_t idx = 0;
+
+		if (c_strcmp(action, "clear") == 0) {
+			subop = FGP_SUBOP_CLEAR;
+		} else {
+			if (!arg || parse_u32(arg, &appid) != 0 || normalize_appid(appid, &appid) != 0)
+				return 2;
+			idx = appid - MIN_APP_PROCESS_UID;
+			if (c_strcmp(action, "add") == 0)
+				subop = FGP_SUBOP_ADD;
+			else if (c_strcmp(action, "del") == 0)
+				subop = FGP_SUBOP_DEL;
+			else if (is_test)
+				subop = FGP_SUBOP_TEST;
+			else
+				return 2;
+		}
+
+		if (is_test) {
+			uint32_t hit = 0;
+			if (!send_ctl_val(op, (subop << 14) | idx, slot, &hit))
+				return 1;
 			out_str(hit ? "1\n" : "0\n");
 			return 0;
 		}
-		return 2;
+
+		if (atomic_wrap && !send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+			return 1;
+		if (!send_ctl(op, (subop << 14) | idx, slot))
+			return 1;
+		if (atomic_wrap && !send_ctl(FGP_OP_TX_COMMIT, 0, 0))
+			return 1;
+		return 0;
 	}
 
 	uint32_t op_add = 0, op_del = 0, op_clear = 0, stat_base = 0;
@@ -365,34 +413,45 @@ static int cmd_list_op(const char *list_name, const char *action, const char *ar
 		op_del = FGP_OP_ALLOW_DEL;
 		op_clear = FGP_OP_ALLOW_CLEAR;
 		stat_base = FGP_STAT_ALLOW_BASE;
-	} else if (c_strcmp(list_name, "scope") == 0) {
-		op_add = FGP_OP_SCOPE_ADD;
-		op_del = FGP_OP_SCOPE_DEL;
-		op_clear = FGP_OP_SCOPE_CLEAR;
-		stat_base = FGP_STAT_SCOPE_BASE;
 	} else {
 		return 2;
 	}
 
-	if (c_strcmp(action, "clear") == 0)
-		return send_ctl(op_clear, 0) ? 0 : 1;
-
-	if (!arg || parse_u32(arg, &appid) != 0 || normalize_appid(appid, &appid) != 0)
-		return 2;
-
-	if (c_strcmp(action, "add") == 0)
-		return send_ctl(op_add, appid) ? 0 : 1;
-	if (c_strcmp(action, "del") == 0)
-		return send_ctl(op_del, appid) ? 0 : 1;
-	if (c_strcmp(action, "test") == 0) {
-		int hit = send_ctl(FGP_OP_GET_STATUS, stat_base + (appid - MIN_APP_PROCESS_UID));
+	if (is_test) {
+		if (!arg || parse_u32(arg, &appid) != 0 || normalize_appid(appid, &appid) != 0)
+			return 2;
+		uint32_t hit = 0;
+		if (!send_ctl_val(FGP_OP_GET_STATUS, stat_base + (appid - MIN_APP_PROCESS_UID), slot, &hit))
+			return 1;
 		out_str(hit ? "1\n" : "0\n");
 		return 0;
 	}
-	return 2;
+
+	if (atomic_wrap && !send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+		return 1;
+
+	int ok = 0;
+	if (c_strcmp(action, "clear") == 0) {
+		ok = send_ctl(op_clear, 0, slot);
+	} else {
+		if (!arg || parse_u32(arg, &appid) != 0 || normalize_appid(appid, &appid) != 0)
+			return 2;
+		if (c_strcmp(action, "add") == 0)
+			ok = send_ctl(op_add, appid, slot);
+		else if (c_strcmp(action, "del") == 0)
+			ok = send_ctl(op_del, appid, slot);
+		else
+			return 2;
+	}
+
+	if (!ok)
+		return 1;
+	if (atomic_wrap && !send_ctl(FGP_OP_TX_COMMIT, 0, 0))
+		return 1;
+	return 0;
 }
 
-static int apply_line(char *line)
+static int apply_line(char *line, uint32_t *cur_slot)
 {
 	while (*line == ' ' || *line == '\t' || *line == '\r')
 		line++;
@@ -419,18 +478,21 @@ static int apply_line(char *line)
 			val[--n] = '\0';
 	}
 
-	if (c_strcmp(key, "reset") == 0)
-		return send_ctl(FGP_OP_RESET, 0) ? 0 : 1;
+	/* reset inside apply just resets the shadow buffer cleanly */
+	if (c_strcmp(key, "reset") == 0) {
+		*cur_slot = 0;
+		return send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_ZERO, 0) ? 0 : 1;
+	}
 	if (c_strcmp(key, "hide_clear") == 0)
-		return send_ctl(FGP_OP_HIDE_CLEAR, 0) ? 0 : 1;
+		return send_ctl(FGP_OP_HIDE_CLEAR, 0, *cur_slot) ? 0 : 1;
 	if (c_strcmp(key, "allow_clear") == 0)
-		return send_ctl(FGP_OP_ALLOW_CLEAR, 0) ? 0 : 1;
+		return send_ctl(FGP_OP_ALLOW_CLEAR, 0, *cur_slot) ? 0 : 1;
 	if (c_strcmp(key, "scope_clear") == 0)
-		return send_ctl(FGP_OP_SCOPE_CLEAR, 0) ? 0 : 1;
+		return send_ctl(FGP_OP_SCOPE_CTL, FGP_SUBOP_CLEAR << 14, 0) ? 0 : 1;
 	if (c_strcmp(key, "exempt_clear") == 0)
-		return send_ctl(FGP_OP_EXEMPT_CTL, FGP_EXEMPT_SUBOP_CLEAR << 14) ? 0 : 1;
+		return send_ctl(FGP_OP_EXEMPT_CTL, FGP_SUBOP_CLEAR << 14, 0) ? 0 : 1;
 	if (c_strcmp(key, "bind_clear") == 0)
-		return send_ctl(FGP_OP_SET_CALLER_MODE, FGP_BIND_CLEAR_ALL) ? 0 : 1;
+		return send_ctl(FGP_OP_SET_CALLER_MODE, FGP_BIND_CLEAR_ALL, 0) ? 0 : 1;
 
 	if (!val || !*val)
 		return 0;
@@ -439,43 +501,44 @@ static int apply_line(char *line)
 	if (c_strcmp(key, "profile") == 0) {
 		if (parse_u32(val, &num) != 0 || num > FGP_MAX_PROFILES)
 			return 2;
-		return send_ctl(FGP_OP_SET_MODE, FGP_MODE_SELECT_PROFILE | num) ? 0 : 1;
+		*cur_slot = num;
+		return 0;
 	}
 	if (c_strcmp(key, "bind") == 0) {
 		if (parse_u32(val, &num) != 0 || normalize_appid(num, &num) != 0)
 			return 2;
-		return send_ctl(FGP_OP_SET_CALLER_MODE, num) ? 0 : 1;
+		return send_ctl(FGP_OP_SET_CALLER_MODE, num, *cur_slot) ? 0 : 1;
 	}
 	if (c_strcmp(key, "mode") == 0) {
 		if (parse_mode(val, &num) != 0)
 			return 2;
-		return send_ctl(FGP_OP_SET_MODE, num) ? 0 : 1;
+		return send_ctl(FGP_OP_SET_MODE, num, *cur_slot) ? 0 : 1;
 	}
 	if (c_strcmp(key, "caller_mode") == 0) {
 		if (parse_caller_mode(val, &num) != 0)
 			return 2;
-		return send_ctl(FGP_OP_SET_CALLER_MODE, num) ? 0 : 1;
+		return send_ctl(FGP_OP_SET_CALLER_MODE, num, 0) ? 0 : 1;
 	}
 	if (c_strcmp(key, "flags") == 0) {
 		if (parse_u32(val, &num) != 0)
 			return 2;
-		return send_ctl(FGP_OP_SET_FLAGS, num) ? 0 : 1;
+		return send_ctl(FGP_OP_SET_FLAGS, num, 0) ? 0 : 1;
 	}
 	if (c_strcmp(key, "hide") == 0)
-		return cmd_list_op("hide", "add", val);
+		return list_op_exec("hide", "add", val, *cur_slot, 0);
 	if (c_strcmp(key, "allow") == 0)
-		return cmd_list_op("allow", "add", val);
+		return list_op_exec("allow", "add", val, *cur_slot, 0);
 	if (c_strcmp(key, "scope") == 0)
-		return cmd_list_op("scope", "add", val);
+		return list_op_exec("scope", "add", val, 0, 0);
 	if (c_strcmp(key, "exempt") == 0)
-		return cmd_list_op("exempt", "add", val);
+		return list_op_exec("exempt", "add", val, 0, 0);
 
 	return 0;
 }
 
 static int cmd_apply(const char *path)
 {
-	if (!send_ctl(FGP_OP_PING, FGP_PROTO_VERSION)) {
+	if (!send_ctl(FGP_OP_PING, FGP_PROTO_VERSION, 0)) {
 		err_str("fgetpriority module offline\n");
 		return 1;
 	}
@@ -486,9 +549,16 @@ static int cmd_apply(const char *path)
 		return 1;
 	}
 
+	if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_ZERO, 0)) {
+		raw_close((int)fd);
+		err_str("failed to begin shadow transaction\n");
+		return 1;
+	}
+
 	char rbuf[4096];
 	char lbuf[256];
 	size_t llen = 0;
+	uint32_t cur_slot = 0;
 	int rc = 0;
 
 	for (;;) {
@@ -500,7 +570,7 @@ static int cmd_apply(const char *path)
 		if (n == 0) {
 			if (llen > 0) {
 				lbuf[llen] = '\0';
-				if (apply_line(lbuf) != 0)
+				if (apply_line(lbuf, &cur_slot) != 0)
 					rc = 1;
 			}
 			break;
@@ -509,7 +579,7 @@ static int cmd_apply(const char *path)
 			char c = rbuf[i];
 			if (c == '\n') {
 				lbuf[llen] = '\0';
-				if (apply_line(lbuf) != 0)
+				if (apply_line(lbuf, &cur_slot) != 0)
 					rc = 1;
 				llen = 0;
 			} else if (llen + 1 < sizeof(lbuf)) {
@@ -519,53 +589,36 @@ static int cmd_apply(const char *path)
 	}
 
 	raw_close((int)fd);
+
+	/* Atomic single-point publish ONLY if the entire shadow state built cleanly */
+	if (rc == 0) {
+		if (!send_ctl(FGP_OP_TX_COMMIT, 0, 0)) {
+			err_str("failed to commit shadow transaction\n");
+			return 1;
+		}
+	}
 	return rc;
 }
 
 static int cmd_status(void)
 {
-	int active = send_ctl(FGP_OP_PING, FGP_PROTO_VERSION);
-	if (!active) {
+	uint32_t packed = 0;
+	if (!send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_PACKED, 0, &packed)) {
 		out_str("{\"active\":false,\"backend\":\"none\"}\n");
 		return 0;
 	}
 
+	uint32_t btype = packed & 0x3U;
+	uint32_t mode = (packed >> 2) & 0x3U;
+	uint32_t cmode = (packed >> 4) & 0x1U;
+	uint32_t flags = (packed >> 8) & 0x1FU;
+	uint32_t active_profiles = (packed >> 16) & 0x3FU;
+
 	const char *backend = "unknown";
-	if (send_ctl(FGP_OP_GET_STATUS, FGP_STAT_BACKEND_RAW))
+	if (btype == 1U)
 		backend = "raw";
-	else if (send_ctl(FGP_OP_GET_STATUS, FGP_STAT_BACKEND_KPROBE))
+	else if (btype == 2U)
 		backend = "kprobe";
-
-	// Ensure global profile 0 is selected before querying global mode
-	send_ctl(FGP_OP_SET_MODE, FGP_MODE_SELECT_PROFILE | 0U);
-
-	uint32_t mode = FGP_MODE_ALLOWLIST;
-	for (uint32_t m = 0; m <= FGP_MODE_ALL; m++) {
-		if (send_ctl(FGP_OP_GET_STATUS, FGP_STAT_MODE_BASE + m)) {
-			mode = m;
-			break;
-		}
-	}
-
-	uint32_t cmode = FGP_CALLER_ALL;
-	for (uint32_t cm = 0; cm <= FGP_CALLER_SCOPED; cm++) {
-		if (send_ctl(FGP_OP_GET_STATUS, FGP_STAT_CMODE_BASE + cm)) {
-			cmode = cm;
-			break;
-		}
-	}
-
-	uint32_t flags = 0;
-	for (uint32_t b = 0; b < 5; b++) {
-		if (send_ctl(FGP_OP_GET_STATUS, FGP_STAT_FLAG_BASE + b))
-			flags |= (1U << b);
-	}
-
-	uint32_t active_profiles = 0;
-	for (uint32_t s = 0; s < FGP_MAX_PROFILES; s++) {
-		if (send_ctl(FGP_OP_GET_STATUS, FGP_STAT_PROF_BASE + s))
-			active_profiles++;
-	}
 
 	out_str("{\"active\":true,\"proto\":");
 	out_i64(FGP_PROTO_VERSION);
@@ -615,56 +668,71 @@ static int cmd_probe(const char *uid_str)
 int fgpctl_main(int argc, char **argv)
 {
 	if (argc < 2) {
-		err_str("usage: fgpctl <ping|status|reset|mode|caller-mode|flags|hide|allow|scope|exempt|apply|probe>\n");
+		err_str("usage: fgpctl <ping|status|reset|mode|caller-mode|flags|hide|allow|scope|exempt|bind|apply|probe>\n");
 		return 2;
 	}
 
 	const char *cmd = argv[1];
 
 	if (c_strcmp(cmd, "ping") == 0) {
-		int ok = send_ctl(FGP_OP_PING, FGP_PROTO_VERSION);
+		uint32_t ver = 0;
+		int ok = send_ctl_val(FGP_OP_PING, FGP_PROTO_VERSION, 0, &ver);
 		out_str(ok ? "ok\n" : "offline\n");
 		return ok ? 0 : 1;
 	}
 	if (c_strcmp(cmd, "status") == 0)
 		return cmd_status();
 	if (c_strcmp(cmd, "reset") == 0)
-		return send_ctl(FGP_OP_RESET, 0) ? 0 : 1;
+		return send_ctl(FGP_OP_RESET_COMMIT, 0, 0) ? 0 : 1;
 	if (c_strcmp(cmd, "mode") == 0 && argc >= 3) {
 		uint32_t m = 0;
 		if (parse_mode(argv[2], &m) != 0)
 			return 2;
-		return send_ctl(FGP_OP_SET_MODE, m) ? 0 : 1;
+		if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+			return 1;
+		if (!send_ctl(FGP_OP_SET_MODE, m, 0))
+			return 1;
+		return send_ctl(FGP_OP_TX_COMMIT, 0, 0) ? 0 : 1;
 	}
 	if (c_strcmp(cmd, "caller-mode") == 0 && argc >= 3) {
 		uint32_t cm = 0;
 		if (parse_caller_mode(argv[2], &cm) != 0)
 			return 2;
-		return send_ctl(FGP_OP_SET_CALLER_MODE, cm) ? 0 : 1;
+		if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+			return 1;
+		if (!send_ctl(FGP_OP_SET_CALLER_MODE, cm, 0))
+			return 1;
+		return send_ctl(FGP_OP_TX_COMMIT, 0, 0) ? 0 : 1;
 	}
 	if (c_strcmp(cmd, "flags") == 0 && argc >= 3) {
 		uint32_t fl = 0;
 		if (parse_u32(argv[2], &fl) != 0)
 			return 2;
-		return send_ctl(FGP_OP_SET_FLAGS, fl) ? 0 : 1;
-	}
-	if (c_strcmp(cmd, "profile") == 0 && argc >= 3) {
-		uint32_t slot = 0;
-		if (parse_u32(argv[2], &slot) != 0 || slot > FGP_MAX_PROFILES)
-			return 2;
-		return send_ctl(FGP_OP_SET_MODE, FGP_MODE_SELECT_PROFILE | slot) ? 0 : 1;
+		if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+			return 1;
+		if (!send_ctl(FGP_OP_SET_FLAGS, fl, 0))
+			return 1;
+		return send_ctl(FGP_OP_TX_COMMIT, 0, 0) ? 0 : 1;
 	}
 	if (c_strcmp(cmd, "bind") == 0 && argc >= 3) {
-		if (c_strcmp(argv[2], "clear") == 0)
-			return send_ctl(FGP_OP_SET_CALLER_MODE, FGP_BIND_CLEAR_ALL) ? 0 : 1;
-		uint32_t appid = 0;
-		if (parse_u32(argv[2], &appid) != 0 || normalize_appid(appid, &appid) != 0)
+		if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+			return 1;
+		if (c_strcmp(argv[2], "clear") == 0) {
+			if (!send_ctl(FGP_OP_SET_CALLER_MODE, FGP_BIND_CLEAR_ALL, 0))
+				return 1;
+			return send_ctl(FGP_OP_TX_COMMIT, 0, 0) ? 0 : 1;
+		}
+		uint32_t appid = 0, slot = 0;
+		if (argc < 4 || parse_u32(argv[2], &appid) != 0 || normalize_appid(appid, &appid) != 0 ||
+		    parse_u32(argv[3], &slot) != 0 || slot > FGP_MAX_PROFILES)
 			return 2;
-		return send_ctl(FGP_OP_SET_CALLER_MODE, appid) ? 0 : 1;
+		if (!send_ctl(FGP_OP_SET_CALLER_MODE, appid, slot))
+			return 1;
+		return send_ctl(FGP_OP_TX_COMMIT, 0, 0) ? 0 : 1;
 	}
 	if ((c_strcmp(cmd, "hide") == 0 || c_strcmp(cmd, "allow") == 0 ||
 	     c_strcmp(cmd, "scope") == 0 || c_strcmp(cmd, "exempt") == 0) && argc >= 3) {
-		return cmd_list_op(cmd, argv[2], argc >= 4 ? argv[3] : NULL);
+		return list_op_exec(cmd, argv[2], argc >= 4 ? argv[3] : NULL, 0, 1);
 	}
 	if (c_strcmp(cmd, "apply") == 0 && argc >= 3)
 		return cmd_apply(argv[2]);

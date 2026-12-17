@@ -482,27 +482,21 @@
       perCaller.push({ caller, mode, profSys, hidden, allow });
     }
 
-    // Build globalIsolatedHide as the INTERSECTION of hidden targets across all scopes
-    // (excluding scope callers themselves). Using intersection instead of union avoids
-    // main-vs-isolated discrepancies when only 1 scope hides an extra app like v2ray.
+    // Build globalIsolatedHide as the strict INTERSECTION of hidden targets across ALL scopes
+    // (excluding scope callers themselves). If any scope has an empty hidden set, the strict
+    // intersection is empty so isolated callers will never over-hide beyond a scope's rules.
     const globalIsolatedHide = new Set();
     if (perCaller.length > 0) {
-      let common = null;
-      for (const entry of perCaller) {
-        if (entry.hidden.size === 0) continue;
-        if (common === null) {
-          common = new Set(entry.hidden);
-        } else {
-          for (const p of Array.from(common)) {
-            if (!entry.hidden.has(p)) common.delete(p);
-          }
+      const common = new Set(perCaller[0].hidden);
+      for (let i = 1; i < perCaller.length && common.size > 0; i++) {
+        const cur = perCaller[i].hidden;
+        for (const p of Array.from(common)) {
+          if (!cur.has(p)) common.delete(p);
         }
       }
-      if (common) {
-        for (const p of common) {
-          if (!Object.prototype.hasOwnProperty.call(scopeObj, p)) {
-            globalIsolatedHide.add(p);
-          }
+      for (const p of common) {
+        if (!Object.prototype.hasOwnProperty.call(scopeObj, p)) {
+          globalIsolatedHide.add(p);
         }
       }
     }
@@ -578,11 +572,11 @@
       // Ready-to-apply fgetpriority config overlay
       configPatch: {
         enabled: true,
-        mode: "blacklist", // Global fallback used by isolated/sandbox callers (prevents isolated->host canary leak!)
+        mode: "blacklist",
         caller_mode: "scoped", // Apps outside HMA-OSS scope remain untouched!
-        filter_isolated: true,
-        filter_sandbox: true,
-        hide_cross_user: true,
+        filter_isolated: false, // Default OFF: isolated UIDs cannot map to host profiles reliably
+        filter_sandbox: false,  // Default OFF: avoid sandbox->host canary discrepancies
+        hide_cross_user: false, // Default OFF: avoid cross-user canary discrepancies
         require_seccomp: true,
         auto_allow_system: false,
         hide_pkg: globalIsolatedHide,

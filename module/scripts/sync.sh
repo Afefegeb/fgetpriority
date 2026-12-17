@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# fgetpriority configuration resolver, HMA-OSS helper & kernel sync script
+# fgetpriority configuration resolver, HMA-OSS helper & atomic kernel sync script
 
 PATH=/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/system/bin:/vendor/bin:$PATH
 
@@ -9,7 +9,7 @@ FGPCTL="$MODDIR/bin/fgpctl"
 CONF_DIR="/data/adb/fgetpriority"
 CONF_FILE="$CONF_DIR/config.conf"
 RUNTIME_FILE="$CONF_DIR/runtime.conf"
-TMP_APPS="$CONF_DIR/.apps.tsv"
+LOCK_DIR="$CONF_DIR/.apply.lock"
 
 # Common root / hook / detector / debugging packages for quick preset selection
 SENSITIVE_PATTERNS='
@@ -34,9 +34,6 @@ bin.mt.plus
 bin.mt.plus.canary
 '
 
-mkdir -p "$CONF_DIR" 2>/dev/null
-chmod 0700 "$CONF_DIR" 2>/dev/null
-
 find_hma_dir() {
 	for _d in /data/misc/hide_my_applist* /data/system/hide_my_applist*; do
 		if [ -d "$_d" ]; then
@@ -47,47 +44,42 @@ find_hma_dir() {
 	return 1
 }
 
-# Dump installed regular apps (10000..19999) as TSV: pkg<TAB>appid<TAB>is_system
-dump_apps_tsv() {
+# Stream installed regular apps (10000..19999) to stdout as TSV: pkg<TAB>appid<TAB>is_system
+# Pure stdout pipeline: writes zero temporary files on disk.
+stream_apps_tsv() {
 	_early="$1"
-	_out="$2"
-	: > "$_out"
 
 	if [ "$_early" != "1" ] && command -v pm >/dev/null 2>&1; then
-		_sys_tmp="$CONF_DIR/.pm_sys.tmp"
-		_usr_tmp="$CONF_DIR/.pm_usr.tmp"
-		pm list packages -U -s 2>/dev/null > "$_sys_tmp"
-		pm list packages -U -3 2>/dev/null > "$_usr_tmp"
-
-		if [ -s "$_sys_tmp" ] || [ -s "$_usr_tmp" ]; then
-			awk '
-				function emit(line, is_sys,    pkg, uid_s, a, appid) {
-					if (index(line, "package:") != 1) return
-					pkg = line
-					sub(/^package:/, "", pkg)
-					sub(/[[:space:]].*$/, "", pkg)
-					uid_s = line
-					if (index(uid_s, "uid:") == 0) return
-					sub(/^.*uid:/, "", uid_s)
-					sub(/[[:space:]].*$/, "", uid_s)
-					split(uid_s, a, ",")
-					appid = (a[1] + 0) % 100000
-					if (appid >= 10000 && appid <= 19999 && pkg != "") {
-						if (!(pkg in seen)) {
-							seen[pkg] = 1
-							printf "%s\t%d\t%d\n", pkg, appid, is_sys
-						}
+		_pm_out="$({
+			pm list packages -U -s 2>/dev/null | sed 's/^/1	/'
+			pm list packages -U -3 2>/dev/null | sed 's/^/0	/'
+		} | awk -F '\t' '
+			{
+				is_sys = $1 + 0
+				line = $2
+				if (index(line, "package:") != 1) next
+				pkg = line
+				sub(/^package:/, "", pkg)
+				sub(/[[:space:]].*$/, "", pkg)
+				uid_s = line
+				if (index(uid_s, "uid:") == 0) next
+				sub(/^.*uid:/, "", uid_s)
+				sub(/[[:space:]].*$/, "", uid_s)
+				split(uid_s, a, ",")
+				appid = (a[1] + 0) % 100000
+				if (appid >= 10000 && appid <= 19999 && pkg != "") {
+					if (!(pkg in seen)) {
+						seen[pkg] = 1
+						printf "%s\t%d\t%d\n", pkg, appid, is_sys
 					}
 				}
-				FILENAME == ARGV[1] { emit($0, 1); next }
-				FILENAME == ARGV[2] { emit($0, 0); next }
-			' "$_sys_tmp" "$_usr_tmp" | sort -t '	' -k1,1 > "$_out"
-			rm -f "$_sys_tmp" "$_usr_tmp"
-			if [ -s "$_out" ]; then
-				return 0
-			fi
+			}
+		' | sort -t '	' -k1,1)"
+
+		if [ -n "$_pm_out" ]; then
+			printf '%s\n' "$_pm_out"
+			return 0
 		fi
-		rm -f "$_sys_tmp" "$_usr_tmp"
 	fi
 
 	# Fallback for early boot before PackageManagerService is ready
@@ -109,51 +101,81 @@ dump_apps_tsv() {
 					printf "%s\t%d\t%d\n", pkg, appid, is_sys
 				}
 			}
-		' /data/system/packages.list | sort -t '	' -k1,1 > "$_out"
+		' /data/system/packages.list | sort -t '	' -k1,1
 		return 0
 	fi
 	return 1
 }
 
-init_default_config() {
-	if [ -f "$CONF_FILE" ]; then
-		return 0
-	fi
-
-	cat > "$CONF_FILE" << 'EOF'
+print_default_config() {
+	cat << 'EOF'
 # fgetpriority persistent configuration
 enabled=1
 mode=allowlist
 caller_mode=all
-filter_isolated=1
-filter_sandbox=1
-hide_cross_user=1
+filter_isolated=0
+filter_sandbox=0
+hide_cross_user=0
 require_seccomp=1
 auto_allow_system=1
 EOF
+}
 
-	if [ -s "$TMP_APPS" ]; then
+ensure_default_config_on_disk() {
+	_apps_file="$1"
+	if [ -f "$CONF_FILE" ]; then
+		return 0
+	fi
+
+	_tmp_cfg="$CONF_FILE.$$"
+	print_default_config > "$_tmp_cfg"
+	if [ -s "$_apps_file" ]; then
 		for _p in $SENSITIVE_PATTERNS; do
 			[ -z "$_p" ] && continue
-			if awk -F '\t' -v p="$_p" '$1 == p { found=1; exit } END { exit !found }' "$TMP_APPS"; then
-				printf 'hide_pkg=%s\n' "$_p" >> "$CONF_FILE"
+			if awk -F '\t' -v p="$_p" '$1 == p { found=1; exit } END { exit !found }' "$_apps_file"; then
+				printf 'hide_pkg=%s\n' "$_p" >> "$_tmp_cfg"
 			fi
 		done
 	fi
-	chmod 0600 "$CONF_FILE" 2>/dev/null
+	chmod 0600 "$_tmp_cfg" 2>/dev/null
+	mv -f "$_tmp_cfg" "$CONF_FILE"
+}
+
+acquire_apply_lock() {
+	_tries=0
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		_tries=$((_tries + 1))
+		if [ "$_tries" -ge 50 ]; then
+			# Break stale lock left by a killed process
+			rmdir "$LOCK_DIR" 2>/dev/null || rm -rf "$LOCK_DIR" 2>/dev/null
+			mkdir "$LOCK_DIR" 2>/dev/null && break
+			return 1
+		fi
+		sleep 0.2 2>/dev/null || sleep 1
+	done
+	return 0
 }
 
 compile_and_apply() {
 	_early="$1"
-	dump_apps_tsv "$_early" "$TMP_APPS"
-	init_default_config
+	mkdir -p "$CONF_DIR" 2>/dev/null
+	chmod 0700 "$CONF_DIR" 2>/dev/null
+
+	acquire_apply_lock || return 1
+
+	_apps_tmp="$CONF_DIR/.apps.$$.tsv"
+	_rt_tmp="$RUNTIME_FILE.$$"
+	trap 'rm -f "$_apps_tmp" "$_rt_tmp" 2>/dev/null; rmdir "$LOCK_DIR" 2>/dev/null' EXIT INT TERM
+
+	stream_apps_tsv "$_early" > "$_apps_tmp"
+	ensure_default_config_on_disk "$_apps_tmp"
 
 	enabled=1
 	mode="allowlist"
 	caller_mode="all"
-	filter_isolated=1
-	filter_sandbox=1
-	hide_cross_user=1
+	filter_isolated=0
+	filter_sandbox=0
+	hide_cross_user=0
 	require_seccomp=1
 	auto_allow_system=1
 
@@ -294,7 +316,6 @@ compile_and_apply() {
 			}
 		}
 		END {
-			print "reset"
 			print "profile 0"
 			print "mode " mode
 			print "caller_mode " caller_mode
@@ -330,32 +351,30 @@ compile_and_apply() {
 			}
 			print "profile 0"
 		}
-	' "$TMP_APPS" "$CONF_FILE" > "$RUNTIME_FILE"
-	chmod 0600 "$RUNTIME_FILE" 2>/dev/null
-	rm -f "$TMP_APPS" 2>/dev/null
+	' "$_apps_tmp" "$CONF_FILE" > "$_rt_tmp"
+	chmod 0600 "$_rt_tmp" 2>/dev/null
+	mv -f "$_rt_tmp" "$RUNTIME_FILE"
 
+	_rc=1
 	if [ -x "$FGPCTL" ]; then
 		"$FGPCTL" apply "$RUNTIME_FILE"
-		return $?
+		_rc=$?
 	fi
-	return 1
+	return "$_rc"
 }
 
 cmd_list_apps() {
-	dump_apps_tsv 0 "$TMP_APPS"
-	cat "$TMP_APPS"
-	rm -f "$TMP_APPS" 2>/dev/null
+	stream_apps_tsv 0
 }
 
 cmd_preset_sensitive() {
-	dump_apps_tsv 0 "$TMP_APPS"
-	for _p in $SENSITIVE_PATTERNS; do
-		[ -z "$_p" ] && continue
-		if awk -F '\t' -v p="$_p" '$1 == p { found=1; exit } END { exit !found }' "$TMP_APPS"; then
-			printf '%s\n' "$_p"
-		fi
-	done
-	rm -f "$TMP_APPS" 2>/dev/null
+	stream_apps_tsv 0 | awk -F '\t' -v pats="$SENSITIVE_PATTERNS" '
+		BEGIN {
+			n = split(pats, arr, /[ \t\r\n]+/)
+			for (i = 1; i <= n; i++) if (arr[i] != "") want[arr[i]] = 1
+		}
+		($1 in want) { print $1 }
+	'
 }
 
 cmd_find_hma() {
@@ -410,7 +429,7 @@ cmd_status() {
 	exempt_cnt=0
 	bind_cnt=0
 	prof_cnt=0
-	if [ -f "$RUNTIME_FILE" ]; then
+	if [ -r "$RUNTIME_FILE" ]; then
 		eval "$(awk '
 			$1 == "profile" { p = $2 + 0; if (p > 0) profs[p] = 1; next }
 			p == 0 && $1 == "hide" { h++ }
@@ -450,8 +469,11 @@ case "${1:-apply}" in
 		cmd_preset_sensitive
 		;;
 	read-config)
-		init_default_config
-		cat "$CONF_FILE"
+		if [ -r "$CONF_FILE" ]; then
+			cat "$CONF_FILE"
+		else
+			print_default_config
+		fi
 		;;
 	find-hma)
 		cmd_find_hma
