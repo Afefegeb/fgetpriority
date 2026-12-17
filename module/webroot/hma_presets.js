@@ -359,7 +359,6 @@
 
     // Per-caller effective policy entries before deduplication
     const perCaller = []; // { caller, mode, profSys, hidden: Set, allow: Set }
-    const globalIsolatedHide = new Set();
     const warnings = [];
     let skippedUninstalled = 0;
     let whitelistCount = 0;
@@ -444,11 +443,6 @@
         // Note: do NOT delete `caller` from `hidden` before deduplication — the kernel
         // enforces `uid_eq(cuid, who) -> false` unconditionally, so keeping `caller`
         // allows all apps sharing the same preset/template config to merge into 1 slot.
-        for (const p of hidden) {
-          if (!Object.prototype.hasOwnProperty.call(scopeObj, p)) {
-            globalIsolatedHide.add(p);
-          }
-        }
       } else {
         whitelistCount++;
         mode = "allowlist";
@@ -482,13 +476,35 @@
           if (extraAppList.has(p) || tplApps.has(p)) continue;
           if (isRiskyCaller && riskyPackageCache.has(p)) continue;
           hidden.add(p);
+        }
+      }
+
+      perCaller.push({ caller, mode, profSys, hidden, allow });
+    }
+
+    // Build globalIsolatedHide as the INTERSECTION of hidden targets across all scopes
+    // (excluding scope callers themselves). Using intersection instead of union avoids
+    // main-vs-isolated discrepancies when only 1 scope hides an extra app like v2ray.
+    const globalIsolatedHide = new Set();
+    if (perCaller.length > 0) {
+      let common = null;
+      for (const entry of perCaller) {
+        if (entry.hidden.size === 0) continue;
+        if (common === null) {
+          common = new Set(entry.hidden);
+        } else {
+          for (const p of Array.from(common)) {
+            if (!entry.hidden.has(p)) common.delete(p);
+          }
+        }
+      }
+      if (common) {
+        for (const p of common) {
           if (!Object.prototype.hasOwnProperty.call(scopeObj, p)) {
             globalIsolatedHide.add(p);
           }
         }
       }
-
-      perCaller.push({ caller, mode, profSys, hidden, allow });
     }
 
     // Deduplicate identical (mode, profSys, hidden, allow) into profile slots 1..MAX_KERNEL_PROFILES

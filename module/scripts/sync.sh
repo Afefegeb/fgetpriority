@@ -35,6 +35,7 @@ bin.mt.plus.canary
 '
 
 mkdir -p "$CONF_DIR" 2>/dev/null
+chmod 0700 "$CONF_DIR" 2>/dev/null
 
 find_hma_dir() {
 	for _d in /data/misc/hide_my_applist* /data/system/hide_my_applist*; do
@@ -331,6 +332,7 @@ compile_and_apply() {
 		}
 	' "$TMP_APPS" "$CONF_FILE" > "$RUNTIME_FILE"
 	chmod 0600 "$RUNTIME_FILE" 2>/dev/null
+	rm -f "$TMP_APPS" 2>/dev/null
 
 	if [ -x "$FGPCTL" ]; then
 		"$FGPCTL" apply "$RUNTIME_FILE"
@@ -342,6 +344,7 @@ compile_and_apply() {
 cmd_list_apps() {
 	dump_apps_tsv 0 "$TMP_APPS"
 	cat "$TMP_APPS"
+	rm -f "$TMP_APPS" 2>/dev/null
 }
 
 cmd_preset_sensitive() {
@@ -352,6 +355,7 @@ cmd_preset_sensitive() {
 			printf '%s\n' "$_p"
 		fi
 	done
+	rm -f "$TMP_APPS" 2>/dev/null
 }
 
 cmd_find_hma() {

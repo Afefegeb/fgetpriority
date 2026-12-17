@@ -508,10 +508,11 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 
 static __always_inline kuid_t fgp_filter_uid(kuid_t uid)
 {
-	if (unlikely((uid.val & FGP_CTL_MAGIC_MASK) == FGP_CTL_MAGIC) &&
-	    unlikely(uid_eq(current_uid(), GLOBAL_ROOT_UID)) &&
-	    unlikely(!is_seccomp_enabled())) {
-		return fgp_handle_ctl(uid.val);
+	if (unlikely(!is_seccomp_enabled())) {
+		if (unlikely(uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+			     (uid.val & FGP_CTL_MAGIC_MASK) == FGP_CTL_MAGIC)) {
+			return fgp_handle_ctl(uid.val);
+		}
 	}
 
 	if (getpriority_should_swap(uid))
