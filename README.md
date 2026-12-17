@@ -8,8 +8,9 @@ A small ARM64 LKM + KernelSU module for hiding `getpriority` / `setpriority` / `
   - **Smart System Allowlist (default)**: automatically keeps preinstalled system apps (`SystemUI`, `Launcher`, `GMS`, `WebView`, etc.) visible so full `10000..19999` scans never return 0 running apps and system-app canaries pass, while third-party apps remain hidden.
   - **Targeted Blacklist Mode**: hides only selected sensitive apps for maximum stealth (passes all canaries including isolated-to-host probes).
   - **Strict All Mode**: legacy full `[10000, 19999]` hiding.
-- **Isolated & SDK Sandbox Caller Consistency**: filters callers from isolated processes (`90000..99999`) and SDK sandboxes (`20000..29999`) while preserving them as visible targets (canaries).
-- **Multi-user / Work Profile / Dual-app Isolation**: accurately separates `userId = uid / 100000` and `appId = uid % 100000`.
+- **Safe Anti-Canary Defaults & Optional Isolation**:
+  - Isolated (`90000..99999`), SDK sandbox (`20000..29999`), and cross-user (`userId !=`) filtering are opt-in (off by default) to avoid isolated-to-host and cross-user self-twin canary detections, while preserving them as visible targets.
+  - Double-buffered shadow state with atomic `TX_BEGIN` / `TX_COMMIT` publishing eliminates temporary hide-all or torn-bitmap windows during `apply`.
 - **Timing-neutral & Scoped Hooks**:
   - Raw branch patch swaps `uid` to `INVALID_UID` before `find_user()` (eliminates `find_user + free_uid` timing differences and adds full rollback on partial patch failure).
   - Kprobe fallback is scoped strictly to priority syscalls (native ARM64 and compat ARM32).
@@ -28,3 +29,4 @@ Install the KernelSU module ZIP and reboot (or hot-install). It works out of the
 
 - [backslashxx](https://github.com/backslashxx) - Initial project owner
 - [KodateMitsuru](https://github.com/KodateMitsuru) - LKM installation script and other indirect contributions
+- [Afefegeb](https://github.com/Afefegeb) - Per-caller UID policy engine, HMA-OSS preset integration, atomic control protocol & light WebUI
