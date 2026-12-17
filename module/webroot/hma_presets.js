@@ -313,18 +313,17 @@
       if (matchesDetectorRule(pkg)) resolved.detector_apps.add(pkg);
     }
 
-    // 3. Apply remaining name-based & exact rules (BasePreset.exactPackageNames are NOT in preset_cache_v2.json)
-    for (const [pkg, info] of installedMap.entries()) {
+    // 3. Apply remaining name-based & exact rules (BasePreset.exactPackageNames are NOT in preset_cache_v2.json).
+    // IMPORTANT: Never delete packages already present in HMA-OSS's live preset_cache_v2.json
+    // (e.g. updated/OEM preloaded system apps in accessibility_apps like com.heytap.quicksearchbox),
+    // because HMA-OSS AppPresets.importCache() treats preset_cache_v2.json as authoritative.
+    for (const [pkg] of installedMap.entries()) {
       if (PACKAGES_SHOULD_NOT_HIDE.has(pkg)) continue;
       if (matchesCustomRomRule(pkg)) resolved.custom_rom.add(pkg);
       if (matchesRootRule(pkg, resolved.detector_apps)) resolved.root_apps.add(pkg);
       if (EXACT.xposed.has(pkg)) resolved.xposed.add(pkg);
       if (matchesSusRule(pkg)) resolved.sus_apps.add(pkg);
       if (matchesShizukuRule(pkg)) resolved.shizuku_dhizuku.add(pkg);
-      if (info && info.isSystem) resolved.accessibility_apps.delete(pkg);
-    }
-    for (const detPkg of resolved.detector_apps) {
-      resolved.accessibility_apps.delete(detPkg);
     }
 
     return {
