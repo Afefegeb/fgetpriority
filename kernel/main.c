@@ -72,10 +72,15 @@ static int compat_kallsyms_lookup_size_offset(unsigned long addr, unsigned long 
 
 	char *c_sz = strchr(buf, '/');
 	if (!c_sz)
-		return 0;		
+		return 0;
+
+	// Strip trailing " [module_name]" emitted by sprint_symbol for module symbols.
+	char *c_sp = strchr(c_sz + 1, ' ');
+	if (c_sp)
+		c_sp[0] = 0;
 
 	if (kstrtoul(c_sz + 1, 0, &u_sz))
-		return 0;		
+		return 0;
 
 	// null '/', strtok called back.
 	c_sz[0] = 0;
@@ -180,8 +185,6 @@ found_candidate:;
 	return 0;
 }
 
-static int resolve_init_user_ns(void);
-
 static int bootstrap_module(void)
 {
 	/**
@@ -223,10 +226,6 @@ resolve:
 		return -ENOENT;
 
 	smp_mb();
-
-	int r = resolve_init_user_ns();
-	if (r)
-		return r;
 
 	return 0;
 }
@@ -334,6 +333,8 @@ static void __exit fgetpriority_exit(void)
 	int r = getpriority_hook_exit();
 	if (r)
 		pr_info("%s: ret: %d \n", __func__, r);
+	else
+		synchronize_rcu();
 
 	getpriority_kp_exit();
 	pr_info("exit: ignore rmmod dmesg splat. #notabug\n");

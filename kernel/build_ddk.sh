@@ -9,7 +9,7 @@ export LLVM_IAS=1
 MODULE_DIR=$PWD/../module
 export KO_INSTALL_DIR=$MODULE_DIR/ko
 rm -rf $KO_INSTALL_DIR &>/dev/null || true
-mkdir $KO_INSTALL_DIR &>/dev/null || true
+mkdir -p $KO_INSTALL_DIR $MODULE_DIR/bin &>/dev/null || true
 
 ORIGINAL_PATH=$PATH
 
@@ -38,6 +38,13 @@ do
     cp fgetpriority.ko ${KO_INSTALL_DIR}/${KMI}_arm64_fgetpriority.ko
     make -f Makefile.ddk clean
 done
+
+# Build freestanding ARM64 fgpctl using the last configured DDK clang
+clang --target=aarch64-linux-gnu -fuse-ld=lld -ffreestanding -nostdlib -static -Os \
+    -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables \
+    -fno-unwind-tables -Wl,--build-id=none -o "$MODULE_DIR/bin/fgpctl" ../tools/fgpctl.c
+llvm-strip -s "$MODULE_DIR/bin/fgpctl"
+chmod 0755 "$MODULE_DIR/bin/fgpctl" "$MODULE_DIR/scripts/"*.sh "$MODULE_DIR/"*.sh
 
 cd $MODULE_DIR
 

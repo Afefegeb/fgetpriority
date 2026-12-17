@@ -67,5 +67,8 @@ else
 fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
-for f in "$MODPATH"/*.sh; do chmod 0755 "$f"; done
+for f in "$MODPATH"/*.sh "$MODPATH"/scripts/*.sh; do
+  [ -e "$f" ] && chmod 0755 "$f"
+done
+[ -f "$MODPATH/bin/fgpctl" ] && chmod 0755 "$MODPATH/bin/fgpctl"
 [ -f "$MODPATH/ko/fgetpriority.ko" ] && chmod 0644 "$MODPATH/ko/fgetpriority.ko"

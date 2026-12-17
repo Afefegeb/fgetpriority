@@ -42,10 +42,15 @@ static struct kprobe *kp_find_user = nullptr;
 // struct user_struct *find_user(kuid_t uid)
 static int kp_find_user_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	kuid_t *p_uid = (kuid_t *)&PT_REGS_PARM1(regs);
+	// Only intercept priority syscalls so unrelated kernel callers of find_user() are untouched.
+	if (unlikely(!fgp_is_priority_syscall()))
+		return 0;
 
-	if (getpriority_should_swap(*(int *)p_uid))
-		*(int *)p_uid = HIDDEN_PRIORITY_UID;
+	kuid_t uid = KUIDT_INIT((u32)PT_REGS_PARM1(regs));
+	kuid_t filtered = fgp_filter_uid(uid);
+
+	if (unlikely(!uid_eq(filtered, uid)))
+		PT_REGS_PARM1(regs) = (u64)filtered.val;
 
 	return 0;
 }
@@ -56,14 +61,17 @@ static __init int getpriority_kp_init(void)
 	if (!kp_find_user)
 		return -EAGAIN;
 
+	WRITE_ONCE(fgp_backend_type, FGP_BACKEND_KPROBE);
 	pr_info("%s: kp armed: 0x%lx \n", __func__, (uintptr_t)kp_find_user);
 	return 0;
 }
 
 static int getpriority_kp_exit(void)
 {
-	if (!!kp_find_user)
+	if (!!kp_find_user) {
 		pr_info("%s: disarming kp: 0x%lx \n", __func__, (uintptr_t)kp_find_user);
+		WRITE_ONCE(fgp_backend_type, FGP_BACKEND_NONE);
+	}
 
 	destroy_kprobe(&kp_find_user);
 	return 0;

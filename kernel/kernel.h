@@ -29,8 +29,14 @@
 #include <asm/current.h>
 #include <asm/memory.h>
 #include <asm/syscall.h>
+#include <asm/unistd.h>
 
+#include <linux/bitmap.h>
+#ifdef CONFIG_COMPAT
+#include <linux/compat.h>
+#endif
 #include <linux/compiler.h>
+#include <linux/cred.h>
 #include <linux/init.h>
 #include <linux/ioprio.h>
 #include <linux/kernel.h>
@@ -45,6 +51,7 @@
 #include <linux/slab.h>
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
+#include <linux/uidgid.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 

@@ -9,7 +9,6 @@
  */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpragmas"
-#pragma GCC diagnostic ignored "-Winfinite-recursion"
 
 #if defined(__GNUC__) && !defined(__clang__)
 #define KEEP_SYMBOL_NO_TAIL __attribute__((used)) noinline __attribute__((optimize("no-optimize-sibling-calls")))
@@ -17,60 +16,74 @@
 #define KEEP_SYMBOL_NO_TAIL __attribute__((used)) noinline __attribute__((disable_tail_calls))
 #endif
 
-#ifdef MODULE /* stub for free_uid() */
+#ifdef MODULE /* stub patched to real find_user() at init */
 __asm__ (
-	"\n .text			"
-	"\n .p2align 2			"
-	"\n .global gp_free_uid		"
-	"\n gp_free_uid:		"
-	"\n brk #1			"
-);					
-KEEP_SYMBOL_NO_TAIL void gp_free_uid(struct user_struct *up);
-
+	"\n .text"
+	"\n .p2align 2"
+	"\n .global gp_orig_find_user"
+	"\n gp_orig_find_user:"
+	"\n brk #1"
+);
+extern struct user_struct *gp_orig_find_user(kuid_t uid);
 #else /* ! MODULE */
-extern void free_uid(struct user_struct *);
-#define gp_free_uid free_uid
+extern struct user_struct *find_user(kuid_t uid);
+#define gp_orig_find_user find_user
 #endif /* ! MODULE */
 
 KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
 {
-	// we can actually return early if we want to
-	// but, this makes sure everything does the same work.
-	struct user_struct *ret = gphook_find_user(uid);
-	if (getpriority_should_swap(*(int *)&uid)) {
-		gp_free_uid(ret);
-		return nullptr;
-	}
+	/*
+	 * Swap uid to INVALID_UID before calling real find_user().
+	 * This eliminates any timing side-channel between running and
+	 * non-running hidden UIDs and avoids refcounting real user_structs.
+	 */
+	uid = fgp_filter_uid(uid);
+	asm volatile("" : "+r"(uid.val));
 
+	struct user_struct *ret = gp_orig_find_user(uid);
+	asm volatile("" : "+r"(ret));
 	return ret;
 }
 
 #pragma GCC diagnostic pop
 #undef KEEP_SYMBOL_NO_TAIL
 
-#define estimate_sz	(256 * 4)
+#define estimate_sz (256 * 4)
 
-#ifdef CONFIG_MODULES
-#define kernel_function_lookup(name) kallsyms_lookup_name(#name)
-#else
-#define kernel_function_lookup(name) ({ 						\
-	pr_info("kernel_function_lookup: %s addr: 0x%lx\n", #name, (uintptr_t)&name);	\
-	(uintptr_t)&name; 								\
-})
-#endif
-
-#define self_patch_hook(hook_fn, tgt) ({					\
-	uintptr_t hook_p = kernel_function_lookup(hook_fn);			\
-	int ret = arm64_b_or_bl_patch(hook_p, get_ksym_size(hook_p, estimate_sz), hook_p, tgt);	\
-	pr_info("patch_hook: %s ret: %d \n", #hook_fn, ret);			\
-	ret;									\
-})
-
+static const char *const priority_syscalls[] = {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
-#define syscall_lookup(name) kallsyms_lookup_name("__arm64_" name)
+	"__arm64_sys_getpriority",
+	"__arm64_sys_setpriority",
+	"__arm64_sys_ioprio_set",
+	"__arm64_sys_ioprio_get",
 #else
-#define syscall_lookup(name) kallsyms_lookup_name(name)
+	"sys_getpriority",
+	"sys_setpriority",
+	"sys_ioprio_set",
+	"sys_ioprio_get",
 #endif
+};
+
+static uintptr_t patched_callsites[ARRAY_SIZE(priority_syscalls)];
+static size_t patched_callsite_sizes[ARRAY_SIZE(priority_syscalls)];
+static unsigned int patched_callsite_count = 0;
+
+static void getpriority_hook_rollback(uintptr_t find_user_addr)
+{
+	uintptr_t hook_addr = (uintptr_t)&gphook_find_user;
+
+	while (patched_callsite_count > 0) {
+		unsigned int i = --patched_callsite_count;
+		int r = arm64_b_or_bl_patch(patched_callsites[i],
+					    patched_callsite_sizes[i],
+					    hook_addr,
+					    find_user_addr);
+		if (r)
+			pr_info("%s: rollback callsite[%u] failed: %d\n", __func__, i, r);
+		patched_callsites[i] = 0;
+		patched_callsite_sizes[i] = 0;
+	}
+}
 
 static __init int getpriority_hook_init(void)
 {
@@ -78,103 +91,57 @@ static __init int getpriority_hook_init(void)
 	if (!symbol_addr)
 		return -ENOENT;
 
-	int ret = self_patch_hook(gphook_find_user, symbol_addr);
-	if (ret)
-		return ret;
+	uintptr_t hook_addr = (uintptr_t)&gphook_find_user;
+	int ret = 0;
 
 #ifdef MODULE
-	uintptr_t symbol_addr2 = kallsyms_lookup_name("free_uid");
-	if (!symbol_addr2)
-		return -ENOENT;
-
-	uintptr_t gphook_find_user_p = kallsyms_lookup_name("gphook_find_user");
-	if (!gphook_find_user_p)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(gphook_find_user_p, get_ksym_size(gphook_find_user_p, estimate_sz), kernel_function_lookup(gp_free_uid), (uintptr_t)symbol_addr2);
-	if (ret)
+	ret = arm64_b_or_bl_patch(hook_addr,
+				  get_ksym_size(hook_addr, estimate_sz),
+				  (uintptr_t)&gp_orig_find_user,
+				  symbol_addr);
+	if (ret) {
+		pr_info("%s: patch gp_orig_find_user failed: %d\n", __func__, ret);
 		return ret;
+	}
 #endif
 
-	// now patch callsites
-	uintptr_t callsite = syscall_lookup("sys_getpriority");
-	if (!callsite)
-		return -ENOENT;
+	patched_callsite_count = 0;
+	for (unsigned int i = 0; i < ARRAY_SIZE(priority_syscalls); i++) {
+		uintptr_t callsite = kallsyms_lookup_name(priority_syscalls[i]);
+		if (!callsite) {
+			pr_info("%s: syscall %s not found\n", __func__, priority_syscalls[i]);
+			getpriority_hook_rollback(symbol_addr);
+			return -ENOENT;
+		}
 
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
-	if (ret)
-		return ret;
+		size_t sz = get_ksym_size(callsite, estimate_sz);
+		ret = arm64_b_or_bl_patch(callsite, sz, symbol_addr, hook_addr);
+		if (ret) {
+			pr_info("%s: patch %s failed: %d\n", __func__, priority_syscalls[i], ret);
+			getpriority_hook_rollback(symbol_addr);
+			return ret;
+		}
 
-	callsite = syscall_lookup("sys_setpriority");
-	if (!callsite)
-		return -ENOENT;
+		patched_callsites[patched_callsite_count] = callsite;
+		patched_callsite_sizes[patched_callsite_count] = sz;
+		patched_callsite_count++;
+	}
 
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
-	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_ioprio_set");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
-	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_ioprio_get");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
-	if (ret)
-		return ret;
-
-	pr_info("%s: ok! \n", __func__);
-	return ret;
+	WRITE_ONCE(fgp_backend_type, FGP_BACKEND_RAW);
+	pr_info("%s: ok! patched %u callsites\n", __func__, patched_callsite_count);
+	return 0;
 }
 
 static int getpriority_hook_exit(void)
 {
+	if (!patched_callsite_count)
+		return 0;
+
 	uintptr_t symbol_addr = kallsyms_lookup_name("find_user");
 	if (!symbol_addr)
 		return -ENOENT;
 
-	uintptr_t hook_addr = (uintptr_t)&gphook_find_user;
-	if (!hook_addr)
-		return -ENOENT;
-
-	// restore callsites
-	uintptr_t callsite = syscall_lookup("sys_getpriority");
-	if (!callsite)
-		return -ENOENT;
-
-	int ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_setpriority");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_ioprio_set");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_ioprio_get");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
+	getpriority_hook_rollback(symbol_addr);
+	WRITE_ONCE(fgp_backend_type, FGP_BACKEND_NONE);
 	return 0;
 }

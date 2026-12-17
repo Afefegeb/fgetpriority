@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="color-scheme" content="light" />
+  <title>fgetpriority</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sticky Header -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <path d="M9 12l2 2 4-4"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1>fgetpriority</h1>
+            <span id="headerSubtitle" class="brand-sub" data-i18n="subtitle">UID 优先级防探测控制面板</span>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="langBtn" class="icon-pill" type="button" title="Switch Language">EN</button>
+          <button id="refreshBtn" class="icon-btn" type="button" aria-label="Refresh">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="23 4 23 10 17 10"/>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Segmented Tabs -->
+      <nav class="tab-bar" role="tablist">
+        <button class="tab-item active" data-tab="overview" role="tab" aria-selected="true" data-i18n="tab_overview">概览与策略</button>
+        <button class="tab-item" data-tab="apps" role="tab" aria-selected="false" data-i18n="tab_apps">应用与 UID</button>
+        <button class="tab-item" data-tab="diag" role="tab" aria-selected="false" data-i18n="tab_diag">诊断测试</button>
+      </nav>
+    </header>
+
+    <!-- Main Content -->
+    <main class="content">
+      <div id="demoBanner" class="banner-info hidden">
+        <span data-i18n="demo_banner">当前处于浏览器预览模式（未检测到 KernelSU WebUI 接口），显示模拟数据。</span>
+      </div>
+
+      <!-- TAB 1: OVERVIEW -->
+      <section id="tab-overview" class="tab-panel active">
+        <!-- Status Hero Card -->
+        <div class="card hero-card">
+          <div class="hero-top">
+            <div class="status-group">
+              <span id="statusDot" class="status-dot offline"></span>
+              <div>
+                <div id="statusTitle" class="hero-title" data-i18n="status_checking">正在检测内核状态...</div>
+                <div id="statusMeta" class="hero-meta">--</div>
+              </div>
+            </div>
+            <label class="switch" aria-label="Master enable">
+              <input type="checkbox" id="optEnabled" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-box">
+              <div class="stat-val" id="statHide">0</div>
+              <div class="stat-lbl" data-i18n="stat_hide">显式隐藏</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-val" id="statAllow">0</div>
+              <div class="stat-lbl" data-i18n="stat_allow">放行白名单</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-val" id="statScope">0</div>
+              <div class="stat-lbl" data-i18n="stat_scope">调用作用域</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-val" id="statExempt">0</div>
+              <div class="stat-lbl" data-i18n="stat_exempt">豁免调用者</div>
+            </div>
+          </div>
+
+          <div class="hero-actions">
+            <button id="btnSyncNow" class="btn btn-primary" type="button" data-i18n="btn_sync">同步并立即应用</button>
+            <button id="btnReloadKo" class="btn btn-ghost" type="button" data-i18n="btn_reload_ko">重载内核模块</button>
+          </div>
+        </div>
+
+        <!-- HMA-OSS Joint Anti-Leak Integration -->
+        <div class="section-head">
+          <h2 data-i18n="sec_hma">HMA-OSS 联合配置导入（防跨层露馅）</h2>
+        </div>
+        <div class="card hma-card">
+          <div class="hma-head">
+            <div>
+              <div class="toggle-title" data-i18n="hma_title">自动对齐 HMA-OSS 作用域与 7 大内置预设</div>
+              <div id="hmaEnvMeta" class="toggle-desc" data-i18n="hma_checking">正在检测本机 HMA-OSS 数据目录与预设缓存...</div>
+            </div>
+            <span id="hmaProfileBadge" class="badge badge-gray">0 Profiles</span>
+          </div>
+
+          <p class="hma-note" data-i18n="hma_note">
+            联合使用时，若 PackageManager 与 getpriority 可见应用不一致会导致露馅。导入 HMA-OSS 配置后，内核将为每个作用域应用建立 1:1 独立策略（自动解析 root_apps / xposed / sus_apps / detector_apps / shizuku_dhizuku / accessibility_apps / custom_rom 预设并融合本机 preset_cache_v2.json）。
+          </p>
+
+          <div class="hma-actions">
+            <button id="btnHmaImportLive" class="btn btn-primary" type="button" data-i18n="btn_hma_live">一键读取本机 HMA-OSS</button>
+            <button id="btnHmaImportFile" class="btn btn-ghost" type="button" data-i18n="btn_hma_file">导入导出 JSON 文件</button>
+          </div>
+          <input id="hmaFileInput" type="file" accept=".json,application/json,text/plain" class="hidden" />
+
+          <div class="hma-sub-actions">
+            <button id="btnHmaTogglePaste" class="btn-mini btn-soft" type="button" data-i18n="btn_hma_paste">粘贴 JSON 导入</button>
+            <button id="btnHmaClearProfiles" class="btn-mini btn-danger-soft hidden" type="button" data-i18n="btn_hma_clear">清除 HMA 独立策略</button>
+          </div>
+
+          <div id="hmaPasteBox" class="hma-paste-box hidden">
+            <textarea id="hmaPasteInput" rows="5" placeholder='粘贴 HMA-OSS 导出的 config.json 内容...' data-i18n-placeholder="hma_paste_placeholder"></textarea>
+            <button id="btnHmaParsePaste" class="btn btn-secondary" type="button" data-i18n="btn_hma_parse">解析并导入配置</button>
+          </div>
+
+          <div id="hmaSummaryBox" class="hma-summary hidden"></div>
+        </div>
+
+        <!-- Target Hiding Policy -->
+        <div class="section-head">
+          <h2 data-i18n="sec_target_mode">目标 UID 隐藏策略</h2>
+        </div>
+        <div class="card policy-group" id="targetModeGroup">
+          <label class="policy-option">
+            <input type="radio" name="targetMode" value="allowlist" />
+            <div class="policy-body">
+              <div class="policy-title-row">
+                <span class="policy-title" data-i18n="mode_allowlist_title">智能放行系统应用</span>
+                <span class="badge badge-blue" data-i18n="badge_recommended">推荐</span>
+              </div>
+              <p class="policy-desc" data-i18n="mode_allowlist_desc">自动放行所有预装系统应用 (SystemUI / Launcher / GMS 等)，避免 10000–19999 全黑扫描与系统应用金丝雀检测，同时隐藏其余第三方应用。</p>
+            </div>
+          </label>
+
+          <label class="policy-option">
+            <input type="radio" name="targetMode" value="blacklist" />
+            <div class="policy-body">
+              <div class="policy-title-row">
+                <span class="policy-title" data-i18n="mode_blacklist_title">精准黑名单隐藏</span>
+                <span class="badge badge-green" data-i18n="badge_stealth">最高隐蔽</span>
+              </div>
+              <p class="policy-desc" data-i18n="mode_blacklist_desc">仅隐藏在「隐藏目标」中手动勾选的敏感应用 UID。包括隔离进程自检与可见应用探测在内全部无特征。</p>
+            </div>
+          </label>
+
+          <label class="policy-option">
+            <input type="radio" name="targetMode" value="all" />
+            <div class="policy-body">
+              <div class="policy-title-row">
+                <span class="policy-title" data-i18n="mode_all_title">全局严格隐藏</span>
+                <span class="badge badge-amber" data-i18n="badge_legacy">严格</span>
+              </div>
+              <p class="policy-desc" data-i18n="mode_all_desc">隐藏除自身外的全部常规应用 UID (10000–19999)，仅保留系统 UID (&lt;10000) 与隔离/沙盒目标。可能被全量扫描识别。</p>
+            </div>
+          </label>
+        </div>
+
+        <!-- UID Anti-Detection Options -->
+        <div class="section-head">
+          <h2 data-i18n="sec_uid_rules">UID 防检测与隔离策略</h2>
+        </div>
+        <div class="card list-card">
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <div class="toggle-title" data-i18n="opt_isolated_title">过滤隔离进程调用者 (90000–99999)</div>
+              <div class="toggle-desc" data-i18n="opt_isolated_desc">防止检测应用启动 isolatedProcess 绕过过滤并与主进程结果比对</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optFilterIsolated" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <div class="toggle-title" data-i18n="opt_sandbox_title">过滤 SDK 沙盒调用者 (20000–29999)</div>
+              <div class="toggle-desc" data-i18n="opt_sandbox_desc">覆盖 Android 13+ SDK Sandbox 进程，保持与主进程一致</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optFilterSandbox" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <div class="toggle-title" data-i18n="opt_cross_user_title">隐藏跨用户进程 (多用户 / 双开 / 工作资料)</div>
+              <div class="toggle-desc" data-i18n="opt_cross_user_desc">当调用者与目标 userId 不同 (uid / 100000) 时隐藏目标</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optHideCrossUser" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <div class="toggle-title" data-i18n="opt_seccomp_title">仅过滤启用 Seccomp 的进程</div>
+              <div class="toggle-desc" data-i18n="opt_seccomp_desc">所有 Zygote 孵化的应用进程均启用 Seccomp，可避免误伤系统原生守护进程</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optRequireSeccomp" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <div class="toggle-title" data-i18n="opt_auto_sys_title">自动放行系统预装应用</div>
+              <div class="toggle-desc" data-i18n="opt_auto_sys_desc">在智能模式下自动将系统应用 (FLAG_SYSTEM) 同步至白名单</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optAutoAllowSystem" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Caller Scope Mode -->
+        <div class="section-head">
+          <h2 data-i18n="sec_caller_mode">调用者作用域</h2>
+        </div>
+        <div class="card policy-group" id="callerModeGroup">
+          <label class="policy-option">
+            <input type="radio" name="callerMode" value="all" />
+            <div class="policy-body">
+              <div class="policy-title" data-i18n="caller_all_title">全部非特权应用（排除豁免列表）</div>
+              <p class="policy-desc" data-i18n="caller_all_desc">对所有普通应用（及已启用的隔离/沙盒进程）生效，豁免列表中的应用不受限制。</p>
+            </div>
+          </label>
+          <label class="policy-option">
+            <input type="radio" name="callerMode" value="scoped" />
+            <div class="policy-body">
+              <div class="policy-title" data-i18n="caller_scoped_title">仅指定作用域应用</div>
+              <p class="policy-desc" data-i18n="caller_scoped_desc">仅对「调用作用域」中选中的应用生效，其余应用完全直通原版系统调用。</p>
+            </div>
+          </label>
+        </div>
+      </section>
+
+      <!-- TAB 2: APPS & UIDS -->
+      <section id="tab-apps" class="tab-panel">
+        <!-- List selector -->
+        <div class="pill-scroll" id="listTypeBar">
+          <button class="pill active" data-list="hide" type="button" data-i18n="list_hide">隐藏目标</button>
+          <button class="pill" data-list="allow" type="button" data-i18n="list_allow">可见放行</button>
+          <button class="pill" data-list="scope" type="button" data-i18n="list_scope">调用作用域</button>
+          <button class="pill" data-list="exempt" type="button" data-i18n="list_exempt">调用者豁免</button>
+        </div>
+
+        <div id="listHint" class="hint-card"></div>
+
+        <!-- Search & Filter -->
+        <div class="card search-card">
+          <div class="search-wrap">
+            <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <input id="appSearch" type="search" placeholder="搜索包名或 UID (如 10248)..." data-i18n-placeholder="search_placeholder" />
+          </div>
+          <div class="filter-row">
+            <div class="chip-group" id="appFilterBar">
+              <button class="chip active" data-filter="all" type="button" data-i18n="filter_all">全部</button>
+              <button class="chip" data-filter="user" type="button" data-i18n="filter_user">第三方</button>
+              <button class="chip" data-filter="system" type="button" data-i18n="filter_system">系统</button>
+              <button class="chip" data-filter="selected" type="button" data-i18n="filter_selected">已勾选</button>
+            </div>
+            <span id="appCountLabel" class="muted-count">0</span>
+          </div>
+          <div class="batch-row">
+            <button id="btnPresetSensitive" class="btn-mini btn-soft" type="button" data-i18n="btn_preset">一键勾选常见敏感应用</button>
+            <button id="btnClearList" class="btn-mini btn-danger-soft" type="button" data-i18n="btn_clear_list">清空当前列表</button>
+          </div>
+        </div>
+
+        <!-- Manual AppID Input -->
+        <div class="card manual-uid-card">
+          <div class="manual-uid-row">
+            <input id="manualUidInput" type="number" min="10000" max="19999" placeholder="手动添加 AppID (10000–19999)" data-i18n-placeholder="manual_uid_placeholder" />
+            <button id="btnAddManualUid" class="btn btn-secondary" type="button" data-i18n="btn_add">添加</button>
+          </div>
+          <div id="manualUidTags" class="tag-list"></div>
+        </div>
+
+        <!-- App List Container -->
+        <div class="card app-list-card">
+          <div id="appList" class="app-list"></div>
+          <button id="btnLoadMore" class="load-more hidden" type="button" data-i18n="btn_load_more">加载更多</button>
+        </div>
+      </section>
+
+      <!-- TAB 3: DIAGNOSTICS -->
+      <section id="tab-diag" class="tab-panel">
+        <!-- Rule Simulator -->
+        <div class="section-head">
+          <h2 data-i18n="sec_simulator">UID 规则模拟器</h2>
+        </div>
+        <div class="card diag-card">
+          <p class="card-sub" data-i18n="sim_desc">输入任意调用者 UID 与目标 UID，验证当前规则对常规应用、隔离进程 (90000+)、SDK 沙盒 (20000+) 及多用户 UID 的判定结果。</p>
+          <div class="input-grid">
+            <div class="field">
+              <label for="simCaller" data-i18n="sim_caller">调用者 UID</label>
+              <input id="simCaller" type="number" value="10250" />
+            </div>
+            <div class="field">
+              <label for="simTarget" data-i18n="sim_target">目标 UID</label>
+              <input id="simTarget" type="number" value="10120" />
+            </div>
+          </div>
+          <div class="preset-chips">
+            <button class="chip" type="button" data-sim="10250,10120" data-i18n="sim_p1">App → 系统应用</button>
+            <button class="chip" type="button" data-sim="99001,10300" data-i18n="sim_p2">隔离进程 → 敏感应用</button>
+            <button class="chip" type="button" data-sim="10250,99001" data-i18n="sim_p3">App → 隔离金丝雀</button>
+            <button class="chip" type="button" data-sim="10250,1010250" data-i18n="sim_p4">主用户 → 工作资料</button>
+          </div>
+          <div id="simResult" class="sim-result"></div>
+        </div>
+
+        <!-- Kernel Live Probe -->
+        <div class="section-head">
+          <h2 data-i18n="sec_probe">内核实时探针</h2>
+        </div>
+        <div class="card diag-card">
+          <p class="card-sub" data-i18n="probe_desc">以 root 身份查询内核位图状态并探测指定 UID 当前是否存在活跃进程（root 调用本身不会被过滤）。</p>
+          <div class="manual-uid-row">
+            <input id="probeUidInput" type="number" min="0" value="1000" placeholder="输入 UID (例如 1000 或 10250)" />
+            <button id="btnProbeUid" class="btn btn-primary" type="button" data-i18n="btn_probe">执行探测</button>
+          </div>
+          <pre id="probeOutput" class="code-box">Ready.</pre>
+        </div>
+
+        <!-- Raw Config & Reset -->
+        <div class="section-head">
+          <h2 data-i18n="sec_config">配置文件与维护</h2>
+        </div>
+        <div class="card diag-card">
+          <div class="diag-actions">
+            <button id="btnViewConfig" class="btn btn-ghost" type="button" data-i18n="btn_view_cfg">查看当前配置</button>
+            <button id="btnResetDefault" class="btn btn-danger-ghost" type="button" data-i18n="btn_reset_default">恢复默认配置</button>
+          </div>
+          <pre id="configPreview" class="code-box hidden"></pre>
+        </div>
+      </section>
+    </main>
+
+    <!-- Sticky Unsaved Bar -->
+    <div id="saveBar" class="save-bar hidden">
+      <span class="save-bar-text" data-i18n="unsaved_hint">有未应用的配置更改</span>
+      <div class="save-bar-actions">
+        <button id="btnDiscard" class="btn-mini btn-ghost-sm" type="button" data-i18n="btn_discard">放弃</button>
+        <button id="btnSaveApply" class="btn-mini btn-primary-sm" type="button" data-i18n="btn_save_apply">保存并生效</button>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="./hma_presets.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
