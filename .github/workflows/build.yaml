@@ -151,3 +151,23 @@ jobs:
           body: "${{ github.event.head_commit.message }}"
           files: |
             module/fgetpriority_${{ steps.zip.outputs.RELEASE_TAG }}.zip
+
+      - name: Update KernelSU update.json
+        if: steps.zip.outputs.SHOULD_RELEASE == 'true' && github.ref == 'refs/heads/master'
+        run: |
+            cat > update.json <<EOF
+            {
+              "version": "${{ steps.zip.outputs.VERSION }}",
+              "versionCode": ${{ steps.zip.outputs.VERSION_CODE }},
+              "zipUrl": "https://github.com/${{ github.repository }}/releases/download/${{ steps.zip.outputs.RELEASE_TAG }}/fgetpriority_${{ steps.zip.outputs.RELEASE_TAG }}.zip",
+              "changelog": "https://raw.githubusercontent.com/${{ github.repository }}/master/changelog.md"
+            }
+            EOF
+            if ! git diff --quiet update.json; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add update.json
+              git commit -m "[skip ci] chore: update update.json for ${{ steps.zip.outputs.RELEASE_TAG }}"
+              git pull --rebase origin master
+              git push origin HEAD:master
+            fi

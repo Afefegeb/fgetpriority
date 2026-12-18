@@ -29,4 +29,3 @@ Install the KernelSU module ZIP and reboot (or hot-install). It works out of the
 
 - [backslashxx](https://github.com/backslashxx) - Initial project owner
 - [KodateMitsuru](https://github.com/KodateMitsuru) - LKM installation script and other indirect contributions
-- [Afefegeb](https://github.com/Afefegeb) - Per-caller UID policy engine, HMA-OSS preset integration, atomic control protocol & light WebUI
