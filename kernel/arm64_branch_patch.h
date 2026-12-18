@@ -59,6 +59,63 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
 #define BRANCH_TYPE_B		1
 #define BRANCH_TYPE_BL		2
 #define BRANCH_TYPE_B_OR_BL	3
+
+#define FGP_AARCH64_NOP		0xd503201fU
+#define FGP_AARCH64_BTI_MASK	0xffffff3fU
+#define FGP_AARCH64_BTI_VAL	0xd503241fU
+
+/*
+ * Under CONFIG_CFI_CLANG=y (Linux 5.10/5.15 jump-table CFI), taking the address
+ * of a function in C yields its 4-byte (`b target`) or 8-byte BTI (`bti c; b target`)
+ * `.cfi_jt` jump-table stub instead of the real function body. Unwrap it so branch
+ * patching scans and targets real code on both CFI and non-CFI/kCFI kernels.
+ */
+static noinline uintptr_t fgp_unwrap_cfi_jt(uintptr_t addr)
+{
+	uint32_t insn = 0;
+
+	if (!addr)
+		return 0;
+
+	if (copy_from_kernel_nofault(&insn, (void *)addr, sizeof(insn)))
+		return addr;
+
+	if (aarch64_insn_is_b(insn))
+		return addr + aarch64_get_branch_offset(insn);
+
+	if ((insn & FGP_AARCH64_BTI_MASK) == FGP_AARCH64_BTI_VAL) {
+		uint32_t insn2 = 0;
+		if (!copy_from_kernel_nofault(&insn2, (void *)(addr + sizeof(uint32_t)), sizeof(insn2)) &&
+		    aarch64_insn_is_b(insn2))
+			return (addr + sizeof(uint32_t)) + aarch64_get_branch_offset(insn2);
+	}
+
+	return addr;
+}
+
+/*
+ * Find an external unconditional tail-call `b <target>` inside a small syscall
+ * wrapper (e.g. LTO-outlined `__arm64_sys_*` -> `__do_sys_*.llvm.*`).
+ */
+static noinline uintptr_t fgp_find_tail_branch(uintptr_t start_addr, ptrdiff_t width, uintptr_t exclude_addr)
+{
+	uintptr_t end_addr = start_addr + width;
+	uintptr_t curr = start_addr;
+
+	while (curr < end_addr) {
+		uint32_t insn = 0;
+		if (!copy_from_kernel_nofault(&insn, (void *)curr, sizeof(insn)) &&
+		    aarch64_insn_is_b(insn)) {
+			uintptr_t dst = curr + aarch64_get_branch_offset(insn);
+			if ((dst < start_addr || dst >= end_addr) && dst != exclude_addr)
+				return fgp_unwrap_cfi_jt(dst);
+		}
+		curr += sizeof(uint32_t);
+	}
+
+	return 0;
+}
+
 nodiscard static noinline int arm64_branch_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type)
 {
 	if (!target_callsite || !symbol_addr) {
@@ -133,11 +190,18 @@ start_scan:
 	else
 		insn = aarch64_insn_gen_branch_imm(curr_addr, hook_addr, AARCH64_INSN_BRANCH_NOLINK);
 
+	if (insn == AARCH64_BREAK_FAULT) {
+		pr_info("%s: failed to encode branch from 0x%lx to 0x%lx\n", __func__, curr_addr, hook_addr);
+		return -EINVAL;
+	}
+
 	void *arr_addr[] = { (void*)curr_addr };
 	uint32_t arr_insn[] = { insn };
 
 	int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
 	pr_info("%s: patched callsite: 0x%lx ret: %d\n", __func__, curr_addr, res);
+	if (res)
+		return res;
 	patched++;
 
 step_up:

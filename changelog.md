@@ -1,3 +1,9 @@
+## v0.1.2 (versionCode 7)
+
+- Fix raw branch patching on `CONFIG_CFI_CLANG=y` + `CONFIG_ARM64_BTI_KERNEL=y` kernels (unwrap `.cfi_jt` jump-table stubs and patch `gp_orig_find_user` trampoline directly with ±128MB direct `b` or long-range `x16` fallback), avoiding unnecessary fallback to `kprobe`
+- Improve raw callsite discovery for non-inlined/LTO-outlined priority syscalls (`__arm64_sys_*` / `__do_sys_*` / `__se_sys_*` + thin tail-call wrappers) and verify `aarch64_insn_patch_text` return status
+- Harden `getpriority_should_swap()` against boundary/bitmap timing side-channels: precomputed 1-byte `caller_eff[]` table rebuilt on `TX_COMMIT`, interleaved `{hidden, allow}` single-cache-line bitmap words, and branchless clamped lookups across all target UIDs
+
 ## v0.1.1 (versionCode 6)
 
 - Atomic double-buffered shadow state with single-point `TX_COMMIT` publishing (no temporary hide-all window during apply)

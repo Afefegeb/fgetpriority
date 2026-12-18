@@ -47,6 +47,8 @@
 #define MAX_ANDROID_USER_ID      2000U
 
 #define FGP_MAX_PROFILES         32U
+#define FGP_CALLER_EFF_PASS      0xFFU
+#define FGP_BM_WORDS             BITS_TO_LONGS(APPID_COUNT)
 
 /* Hook backend identifier */
 #define FGP_BACKEND_NONE         0U
@@ -136,36 +138,50 @@
 #define is_seccomp_enabled() (!!current->seccomp.mode)
 #endif
 
+/*
+ * Interleave hidden & allow words for each 64-appId block so both bits
+ * always live in the exact same 64-byte cache line on hot-path lookups.
+ */
+struct fgp_bm_word {
+	unsigned long hidden;
+	unsigned long allow;
+};
+
 struct fgp_profile {
 	u8 mode;
-	u8 pad[3];
-	DECLARE_BITMAP(hidden, APPID_COUNT);
-	DECLARE_BITMAP(allow, APPID_COUNT);
+	u8 pad[7];
+	struct fgp_bm_word words[FGP_BM_WORDS];
 };
 
 struct fgp_state {
-	u32 mode;
 	u32 caller_mode;
 	u32 flags;
 	u32 profile_active_mask;
-	DECLARE_BITMAP(hidden_appids, APPID_COUNT);
-	DECLARE_BITMAP(allow_appids, APPID_COUNT);
+	u32 pad;
+	/* slot 0 = global policy, slots 1..FGP_MAX_PROFILES = per-caller profiles */
+	struct fgp_profile slots[FGP_MAX_PROFILES + 1U];
 	DECLARE_BITMAP(caller_scope_appids, APPID_COUNT);
 	DECLARE_BITMAP(caller_exempt_appids, APPID_COUNT);
-	struct fgp_profile profiles[FGP_MAX_PROFILES];
 	u8 caller_profile[APPID_COUNT];
+	/*
+	 * Precomputed single-byte effective caller table rebuilt on TX_COMMIT:
+	 *   FGP_CALLER_EFF_PASS (0xFF) = exempt or out-of-scope (pass-through)
+	 *   0                          = filtered via global slot 0
+	 *   1..FGP_MAX_PROFILES        = filtered via bound per-caller profile slot
+	 * Reduces caller policy lookup from 3 scattered tables to 1 single byte load.
+	 */
+	u8 caller_eff[APPID_COUNT];
 };
 
 static u32 fgp_backend_type = FGP_BACKEND_NONE;
 
 /*
  * Double-buffered configuration state.
- * Starts in safe pass-through (BLACKLIST with empty hidden set) so there is
- * never a boot-time hide-all window before service.sh atomically commits.
+ * Starts in safe pass-through (BLACKLIST with empty hidden set, caller_eff[]=0)
+ * so there is never a boot-time hide-all window before service.sh commits.
  */
 static struct fgp_state fgp_states[2] = {
 	[0] = {
-		.mode = FGP_MODE_BLACKLIST,
 		.caller_mode = FGP_CALLER_ALL,
 		.flags = FGP_DEFAULT_FLAGS,
 	},
@@ -244,26 +260,86 @@ static u32 fgp_popcount32(u32 v)
 	return c;
 }
 
+static __always_inline u32 fgp_bm_word_idx(u32 idx)
+{
+	return idx / BITS_PER_LONG;
+}
+
+static __always_inline unsigned long fgp_bm_bit_mask(u32 idx)
+{
+	return 1UL << (idx % BITS_PER_LONG);
+}
+
+static inline void fgp_slot_set_hidden(struct fgp_profile *p, u32 idx)
+{
+	p->words[fgp_bm_word_idx(idx)].hidden |= fgp_bm_bit_mask(idx);
+}
+
+static inline void fgp_slot_clear_hidden(struct fgp_profile *p, u32 idx)
+{
+	p->words[fgp_bm_word_idx(idx)].hidden &= ~fgp_bm_bit_mask(idx);
+}
+
+static inline bool fgp_slot_test_hidden(const struct fgp_profile *p, u32 idx)
+{
+	return !!(p->words[fgp_bm_word_idx(idx)].hidden & fgp_bm_bit_mask(idx));
+}
+
+static inline void fgp_slot_zero_hidden(struct fgp_profile *p)
+{
+	u32 i;
+	for (i = 0; i < FGP_BM_WORDS; i++)
+		p->words[i].hidden = 0UL;
+}
+
+static inline void fgp_slot_set_allow(struct fgp_profile *p, u32 idx)
+{
+	p->words[fgp_bm_word_idx(idx)].allow |= fgp_bm_bit_mask(idx);
+}
+
+static inline void fgp_slot_clear_allow(struct fgp_profile *p, u32 idx)
+{
+	p->words[fgp_bm_word_idx(idx)].allow &= ~fgp_bm_bit_mask(idx);
+}
+
+static inline bool fgp_slot_test_allow(const struct fgp_profile *p, u32 idx)
+{
+	return !!(p->words[fgp_bm_word_idx(idx)].allow & fgp_bm_bit_mask(idx));
+}
+
+static inline void fgp_slot_zero_allow(struct fgp_profile *p)
+{
+	u32 i;
+	for (i = 0; i < FGP_BM_WORDS; i++)
+		p->words[i].allow = 0UL;
+}
+
+static void fgp_rebuild_caller_eff(struct fgp_state *st)
+{
+	u32 i;
+	bool scoped = (st->caller_mode == FGP_CALLER_SCOPED);
+
+	for (i = 0; i < APPID_COUNT; i++) {
+		if (test_bit(i, st->caller_exempt_appids)) {
+			st->caller_eff[i] = FGP_CALLER_EFF_PASS;
+		} else {
+			u8 prof = st->caller_profile[i];
+			if (prof > 0U && prof <= FGP_MAX_PROFILES)
+				st->caller_eff[i] = prof;
+			else if (scoped && !test_bit(i, st->caller_scope_appids))
+				st->caller_eff[i] = FGP_CALLER_EFF_PASS;
+			else
+				st->caller_eff[i] = 0U;
+		}
+	}
+}
+
 static void fgp_init_state_defaults(struct fgp_state *st)
 {
 	memset(st, 0, sizeof(*st));
-	st->mode = FGP_MODE_BLACKLIST;
+	st->slots[0].mode = FGP_MODE_BLACKLIST;
 	st->caller_mode = FGP_CALLER_ALL;
 	st->flags = FGP_DEFAULT_FLAGS;
-}
-
-static unsigned long *fgp_state_hidden(struct fgp_state *st, u32 slot)
-{
-	if (slot > 0U && slot <= FGP_MAX_PROFILES)
-		return st->profiles[slot - 1U].hidden;
-	return st->hidden_appids;
-}
-
-static unsigned long *fgp_state_allow(struct fgp_state *st, u32 slot)
-{
-	if (slot > 0U && slot <= FGP_MAX_PROFILES)
-		return st->profiles[slot - 1U].allow;
-	return st->allow_appids;
 }
 
 static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
@@ -291,7 +367,7 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		const struct fgp_state *act = &fgp_states[smp_load_acquire(&fgp_active_idx) & 1U];
 
 		if (arg == FGP_STAT_PACKED) {
-			u32 cur_mode = (slot > 0U) ? (u32)act->profiles[slot - 1U].mode : act->mode;
+			u32 cur_mode = (u32)act->slots[slot].mode;
 			u32 pcnt = fgp_popcount32(act->profile_active_mask);
 
 			res = (READ_ONCE(fgp_backend_type) & 0x3U) |
@@ -301,16 +377,10 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			      ((pcnt & 0x3FU) << 16);
 			ok = true;
 		} else if (arg >= FGP_STAT_HIDE_BASE && arg < FGP_STAT_HIDE_BASE + APPID_COUNT) {
-			const unsigned long *bm = (slot > 0U)
-				? act->profiles[slot - 1U].hidden
-				: act->hidden_appids;
-			res = test_bit(arg - FGP_STAT_HIDE_BASE, bm) ? 1U : 0U;
+			res = fgp_slot_test_hidden(&act->slots[slot], arg - FGP_STAT_HIDE_BASE) ? 1U : 0U;
 			ok = true;
 		} else if (arg >= FGP_STAT_ALLOW_BASE && arg < FGP_STAT_ALLOW_BASE + APPID_COUNT) {
-			const unsigned long *bm = (slot > 0U)
-				? act->profiles[slot - 1U].allow
-				: act->allow_appids;
-			res = test_bit(arg - FGP_STAT_ALLOW_BASE, bm) ? 1U : 0U;
+			res = fgp_slot_test_allow(&act->slots[slot], arg - FGP_STAT_ALLOW_BASE) ? 1U : 0U;
 			ok = true;
 		} else if (arg >= FGP_STAT_SCOPE_BASE && arg < FGP_STAT_SCOPE_BASE + APPID_COUNT) {
 			u32 idx = arg - FGP_STAT_SCOPE_BASE;
@@ -357,6 +427,7 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		break;
 
 	case FGP_OP_TX_COMMIT:
+		fgp_rebuild_caller_eff(shd);
 		smp_store_release(&fgp_active_idx, shd_idx);
 		ok = true;
 		break;
@@ -369,10 +440,7 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 
 	case FGP_OP_SET_MODE:
 		if (arg <= FGP_MODE_ALL) {
-			if (slot > 0U)
-				shd->profiles[slot - 1U].mode = (u8)arg;
-			else
-				shd->mode = arg;
+			shd->slots[slot].mode = (u8)arg;
 			ok = true;
 		}
 		break;
@@ -400,39 +468,39 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 
 	case FGP_OP_HIDE_ADD:
 		if (is_regular_appid(arg)) {
-			__set_bit(arg - MIN_APP_PROCESS_UID, fgp_state_hidden(shd, slot));
+			fgp_slot_set_hidden(&shd->slots[slot], arg - MIN_APP_PROCESS_UID);
 			ok = true;
 		}
 		break;
 
 	case FGP_OP_HIDE_DEL:
 		if (is_regular_appid(arg)) {
-			__clear_bit(arg - MIN_APP_PROCESS_UID, fgp_state_hidden(shd, slot));
+			fgp_slot_clear_hidden(&shd->slots[slot], arg - MIN_APP_PROCESS_UID);
 			ok = true;
 		}
 		break;
 
 	case FGP_OP_HIDE_CLEAR:
-		bitmap_zero(fgp_state_hidden(shd, slot), APPID_COUNT);
+		fgp_slot_zero_hidden(&shd->slots[slot]);
 		ok = true;
 		break;
 
 	case FGP_OP_ALLOW_ADD:
 		if (is_regular_appid(arg)) {
-			__set_bit(arg - MIN_APP_PROCESS_UID, fgp_state_allow(shd, slot));
+			fgp_slot_set_allow(&shd->slots[slot], arg - MIN_APP_PROCESS_UID);
 			ok = true;
 		}
 		break;
 
 	case FGP_OP_ALLOW_DEL:
 		if (is_regular_appid(arg)) {
-			__clear_bit(arg - MIN_APP_PROCESS_UID, fgp_state_allow(shd, slot));
+			fgp_slot_clear_allow(&shd->slots[slot], arg - MIN_APP_PROCESS_UID);
 			ok = true;
 		}
 		break;
 
 	case FGP_OP_ALLOW_CLEAR:
-		bitmap_zero(fgp_state_allow(shd, slot), APPID_COUNT);
+		fgp_slot_zero_allow(&shd->slots[slot]);
 		ok = true;
 		break;
 
@@ -469,11 +537,22 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	return INVALID_UID;
 }
 
+/*
+ * Branchless, constant-memory-access UID policy check.
+ *
+ * Eliminates target-dependent early returns (e.g. 9999 vs 19998 vs 20000
+ * boundary steps and hidden vs allow bitmap early-exit differentials) by:
+ *   1. Always executing the same caller_eff[clamped c_idx] 1-byte lookup.
+ *   2. Always loading a single interleaved {hidden, allow} pair from the same
+ *      cache line in slots[slot].words[clamped t_idx].
+ *   3. Combining all predicates with bitwise/CSEL operations.
+ */
 static __always_inline bool getpriority_should_swap(kuid_t who)
 {
 	const struct fgp_state *st = &fgp_states[smp_load_acquire(&fgp_active_idx) & 1U];
 	u32 flags = st->flags;
 
+	/* Process-global / caller-invariant gates (not dependent on target who) */
 	if (unlikely(!(flags & FGP_FLAG_ENABLED)))
 		return false;
 
@@ -481,81 +560,53 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 		return false;
 
 	kuid_t cuid = current_uid();
+	u32 cval = cuid.val;
+	u32 wval = who.val;
 
-	if (unlikely(!is_valid_android_uid(cuid) || !is_valid_android_uid(who)))
-		return false;
+	u32 c_uid = uid_to_userid(cval);
+	u32 c_app = cval - c_uid * AID_USER_OFFSET;
+	u32 w_uid = uid_to_userid(wval);
+	u32 w_app = wval - w_uid * AID_USER_OFFSET;
 
-	// Never hide a process from itself.
-	if (likely(uid_eq(cuid, who)))
-		return false;
+	bool w_reg = is_regular_appid(w_app);
+	bool valid = uid_valid(cuid) & uid_valid(who) &
+		     (c_uid <= MAX_ANDROID_USER_ID) &
+		     (w_uid <= MAX_ANDROID_USER_ID) &
+		     (cval != wval) & w_reg;
 
-	// Only regular app UIDs are eligible targets; preserve system, sandbox, and isolated canaries.
-	u32 target_appid = uid_to_appid(who.val);
-	if (unlikely(!is_regular_appid(target_appid)))
-		return false;
+	/* Single-byte caller lookup (clamped index avoids any branch/OOB) */
+	bool c_reg = is_regular_appid(c_app);
+	u32 c_idx = c_reg ? (c_app - MIN_APP_PROCESS_UID) : 0U;
+	u8 eff = st->caller_eff[c_idx];
 
-	// Determine caller eligibility and optional per-caller profile (e.g. HMA-OSS per-app scope).
-	u32 caller_appid = uid_to_appid(cuid.val);
-	u8 prof_id = 0U;
+	bool c_reg_active = c_reg & (eff != FGP_CALLER_EFF_PASS);
+	bool c_iso_active = is_isolated_appid(c_app) & !!(flags & FGP_FLAG_FILTER_ISOLATED);
+	bool c_sbx_active = is_sandbox_appid(c_app) & !!(flags & FGP_FLAG_FILTER_SANDBOX);
+	bool caller_active = c_reg_active | c_iso_active | c_sbx_active;
 
-	if (is_regular_appid(caller_appid)) {
-		u32 c_idx = caller_appid - MIN_APP_PROCESS_UID;
+	/* Uniform slot selection: 0 = global, 1..32 = bound per-caller profile */
+	u32 slot = (c_reg_active & (eff <= FGP_MAX_PROFILES)) ? (u32)eff : 0U;
+	const struct fgp_profile *p = &st->slots[slot];
 
-		// Exempt callers (e.g. HMA-OSS manager itself) are never filtered.
-		if (unlikely(test_bit(c_idx, st->caller_exempt_appids)))
-			return false;
+	/* Single cache-line target lookup for both hidden and allow bits */
+	u32 t_idx = w_reg ? (w_app - MIN_APP_PROCESS_UID) : 0U;
+	const struct fgp_bm_word *w = &p->words[fgp_bm_word_idx(t_idx)];
+	unsigned long mask = fgp_bm_bit_mask(t_idx);
 
-		prof_id = st->caller_profile[c_idx];
-		if (!prof_id && st->caller_mode == FGP_CALLER_SCOPED) {
-			if (!test_bit(c_idx, st->caller_scope_appids))
-				return false;
-		}
-	} else if (is_isolated_appid(caller_appid)) {
-		if (!(flags & FGP_FLAG_FILTER_ISOLATED))
-			return false;
-	} else if (is_sandbox_appid(caller_appid)) {
-		if (!(flags & FGP_FLAG_FILTER_SANDBOX))
-			return false;
-	} else {
-		return false;
-	}
+	bool in_hidden = !!(w->hidden & mask);
+	bool in_allow  = !!(w->allow & mask);
+	u32 mode = (u32)p->mode;
 
-	const unsigned long *hidden_bm;
-	const unsigned long *allow_bm;
-	u32 mode;
+	bool cross_hide = !!(flags & FGP_FLAG_HIDE_CROSS_USER) &
+			  (c_uid != w_uid) &
+			  (c_app != w_app);
 
-	if (prof_id > 0U && prof_id <= FGP_MAX_PROFILES) {
-		const struct fgp_profile *p = &st->profiles[prof_id - 1U];
-		hidden_bm = p->hidden;
-		allow_bm = p->allow;
-		mode = p->mode;
-	} else {
-		hidden_bm = st->hidden_appids;
-		allow_bm = st->allow_appids;
-		mode = st->mode;
-	}
+	bool hide_by_mode = (mode == FGP_MODE_ALL) |
+			    ((mode == FGP_MODE_ALLOWLIST) & (!in_allow));
+	bool allow_prot   = (mode != FGP_MODE_ALL) & in_allow;
+	bool should_hide  = in_hidden | ((!allow_prot) & (cross_hide | hide_by_mode));
 
-	u32 t_idx = target_appid - MIN_APP_PROCESS_UID;
-
-	// Explicit hidden list always takes highest precedence.
-	if (test_bit(t_idx, hidden_bm))
-		return true;
-
-	// Explicit allowlist protects targets (including against cross-user hiding).
-	if (mode != FGP_MODE_ALL && test_bit(t_idx, allow_bm))
-		return false;
-
-	// Optional cross-user isolation: never overrides explicit allowlist or hides own cross-user twin appId.
-	if ((flags & FGP_FLAG_HIDE_CROSS_USER) &&
-	    uid_to_userid(cuid.val) != uid_to_userid(who.val) &&
-	    caller_appid != target_appid)
-		return true;
-
-	if (mode == FGP_MODE_BLACKLIST)
-		return false;
-
-	// FGP_MODE_ALLOWLIST (not in allow_bm) or FGP_MODE_ALL
-	return true;
+	return valid & caller_active & should_hide;
 }
 
 static __always_inline kuid_t fgp_filter_uid(kuid_t uid)
@@ -570,8 +621,5 @@ static __always_inline kuid_t fgp_filter_uid(kuid_t uid)
 		return uid;
 	}
 
-	if (getpriority_should_swap(uid))
-		return INVALID_UID;
-
-	return uid;
+	return getpriority_should_swap(uid) ? INVALID_UID : uid;
 }

@@ -49,8 +49,8 @@ static int kp_find_user_pre(struct kprobe *p, struct pt_regs *regs)
 	kuid_t uid = KUIDT_INIT((u32)PT_REGS_PARM1(regs));
 	kuid_t filtered = fgp_filter_uid(uid);
 
-	if (unlikely(!uid_eq(filtered, uid)))
-		PT_REGS_PARM1(regs) = (u64)filtered.val;
+	/* Unconditional store avoids a target-dependent branch on swap vs pass */
+	PT_REGS_PARM1(regs) = (u64)filtered.val;
 
 	return 0;
 }
