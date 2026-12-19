@@ -139,19 +139,19 @@
 #endif
 
 /*
- * Interleave hidden & allow words for each 64-appId block so both bits
- * always live in the exact same 64-byte cache line on hot-path lookups.
+ * Interleave hidden & allow words for each 64-appId block and place words[]
+ * at offset 0 of a 64-byte-aligned fgp_profile so every 16-byte {hidden, allow}
+ * pair is strictly contained within a single 64-byte cache line.
  */
 struct fgp_bm_word {
 	unsigned long hidden;
 	unsigned long allow;
-};
+} __aligned(16);
 
 struct fgp_profile {
-	u8 mode;
-	u8 pad[7];
 	struct fgp_bm_word words[FGP_BM_WORDS];
-};
+	u8 mode;
+} __aligned(64);
 
 struct fgp_state {
 	u32 caller_mode;
@@ -206,17 +206,17 @@ static __always_inline bool is_valid_android_uid(kuid_t kuid)
 
 static __always_inline bool is_regular_appid(u32 appid)
 {
-	return appid >= MIN_APP_PROCESS_UID && appid <= MAX_APP_PROCESS_UID;
+	return (u32)(appid - MIN_APP_PROCESS_UID) <= (MAX_APP_PROCESS_UID - MIN_APP_PROCESS_UID);
 }
 
 static __always_inline bool is_sandbox_appid(u32 appid)
 {
-	return appid >= MIN_SDK_SANDBOX_UID && appid <= MAX_SDK_SANDBOX_UID;
+	return (u32)(appid - MIN_SDK_SANDBOX_UID) <= (MAX_SDK_SANDBOX_UID - MIN_SDK_SANDBOX_UID);
 }
 
 static __always_inline bool is_isolated_appid(u32 appid)
 {
-	return appid >= MIN_ISOLATED_PROCESS_UID && appid <= MAX_ISOLATED_PROCESS_UID;
+	return (u32)(appid - MIN_ISOLATED_PROCESS_UID) <= (MAX_ISOLATED_PROCESS_UID - MIN_ISOLATED_PROCESS_UID);
 }
 
 static __always_inline bool fgp_is_native_getpriority(void)
@@ -568,45 +568,47 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	u32 w_uid = uid_to_userid(wval);
 	u32 w_app = wval - w_uid * AID_USER_OFFSET;
 
-	bool w_reg = is_regular_appid(w_app);
-	bool valid = uid_valid(cuid) & uid_valid(who) &
-		     (c_uid <= MAX_ANDROID_USER_ID) &
-		     (w_uid <= MAX_ANDROID_USER_ID) &
-		     (cval != wval) & w_reg;
+	u32 w_reg = (u32)is_regular_appid(w_app);
+	u32 valid = (u32)uid_valid(cuid) & (u32)uid_valid(who) &
+		    (u32)(c_uid <= MAX_ANDROID_USER_ID) &
+		    (u32)(w_uid <= MAX_ANDROID_USER_ID) &
+		    (u32)(cval != wval) & w_reg;
+	/* Prevent compiler from short-circuiting lookups into b.hi when valid == 0 */
+	asm volatile("" : "+r"(valid));
 
-	/* Single-byte caller lookup (clamped index avoids any branch/OOB) */
-	bool c_reg = is_regular_appid(c_app);
-	u32 c_idx = c_reg ? (c_app - MIN_APP_PROCESS_UID) : 0U;
+	/* Single-byte caller lookup (arithmetic mask avoids any branch/OOB) */
+	u32 c_reg = (u32)is_regular_appid(c_app);
+	u32 c_idx = (c_app - MIN_APP_PROCESS_UID) & (0U - c_reg);
 	u8 eff = st->caller_eff[c_idx];
 
-	bool c_reg_active = c_reg & (eff != FGP_CALLER_EFF_PASS);
-	bool c_iso_active = is_isolated_appid(c_app) & !!(flags & FGP_FLAG_FILTER_ISOLATED);
-	bool c_sbx_active = is_sandbox_appid(c_app) & !!(flags & FGP_FLAG_FILTER_SANDBOX);
-	bool caller_active = c_reg_active | c_iso_active | c_sbx_active;
+	u32 c_reg_active = c_reg & (u32)(eff != FGP_CALLER_EFF_PASS);
+	u32 c_iso_active = (u32)is_isolated_appid(c_app) & (u32)!!(flags & FGP_FLAG_FILTER_ISOLATED);
+	u32 c_sbx_active = (u32)is_sandbox_appid(c_app) & (u32)!!(flags & FGP_FLAG_FILTER_SANDBOX);
+	u32 caller_active = c_reg_active | c_iso_active | c_sbx_active;
 
 	/* Uniform slot selection: 0 = global, 1..32 = bound per-caller profile */
-	u32 slot = (c_reg_active & (eff <= FGP_MAX_PROFILES)) ? (u32)eff : 0U;
+	u32 slot = (u32)eff & (0U - (c_reg_active & (u32)(eff <= FGP_MAX_PROFILES)));
 	const struct fgp_profile *p = &st->slots[slot];
 
 	/* Single cache-line target lookup for both hidden and allow bits */
-	u32 t_idx = w_reg ? (w_app - MIN_APP_PROCESS_UID) : 0U;
+	u32 t_idx = (w_app - MIN_APP_PROCESS_UID) & (0U - w_reg);
 	const struct fgp_bm_word *w = &p->words[fgp_bm_word_idx(t_idx)];
 	unsigned long mask = fgp_bm_bit_mask(t_idx);
 
-	bool in_hidden = !!(w->hidden & mask);
-	bool in_allow  = !!(w->allow & mask);
+	u32 in_hidden = (u32)!!(w->hidden & mask);
+	u32 in_allow  = (u32)!!(w->allow & mask);
 	u32 mode = (u32)p->mode;
 
-	bool cross_hide = !!(flags & FGP_FLAG_HIDE_CROSS_USER) &
-			  (c_uid != w_uid) &
-			  (c_app != w_app);
+	u32 cross_hide = (u32)!!(flags & FGP_FLAG_HIDE_CROSS_USER) &
+			 (u32)(c_uid != w_uid) &
+			 (u32)(c_app != w_app);
 
-	bool hide_by_mode = (mode == FGP_MODE_ALL) |
-			    ((mode == FGP_MODE_ALLOWLIST) & (!in_allow));
-	bool allow_prot   = (mode != FGP_MODE_ALL) & in_allow;
-	bool should_hide  = in_hidden | ((!allow_prot) & (cross_hide | hide_by_mode));
+	u32 hide_by_mode = (u32)(mode == FGP_MODE_ALL) |
+			   ((u32)(mode == FGP_MODE_ALLOWLIST) & (in_allow ^ 1U));
+	u32 allow_prot   = (u32)(mode != FGP_MODE_ALL) & in_allow;
+	u32 should_hide  = in_hidden | ((allow_prot ^ 1U) & (cross_hide | hide_by_mode));
 
-	return valid & caller_active & should_hide;
+	return (valid & caller_active & should_hide) != 0U;
 }
 
 static __always_inline kuid_t fgp_filter_uid(kuid_t uid)
@@ -621,5 +623,8 @@ static __always_inline kuid_t fgp_filter_uid(kuid_t uid)
 		return uid;
 	}
 
-	return getpriority_should_swap(uid) ? INVALID_UID : uid;
+	u32 swap = (u32)getpriority_should_swap(uid);
+	asm volatile("" : "+r"(swap));
+	uid.val |= (0U - swap);
+	return uid;
 }
