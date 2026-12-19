@@ -111,7 +111,7 @@ print_default_config() {
 	cat << 'EOF'
 # fgetpriority persistent configuration
 enabled=1
-mode=allowlist
+mode=blacklist
 caller_mode=all
 filter_isolated=0
 filter_sandbox=0
@@ -171,7 +171,7 @@ compile_and_apply() {
 	ensure_default_config_on_disk "$_apps_tmp"
 
 	enabled=1
-	mode="allowlist"
+	mode="blacklist"
 	caller_mode="all"
 	filter_isolated=0
 	filter_sandbox=0

@@ -94,19 +94,19 @@
 
         <!-- HMA-OSS Joint Anti-Leak Integration -->
         <div class="section-head">
-          <h2 data-i18n="sec_hma">HMA-OSS 联合配置导入（防跨层露馅）</h2>
+          <h2 data-i18n="sec_hma">HMA-OSS 配置导入</h2>
         </div>
         <div class="card hma-card">
           <div class="hma-head">
             <div>
-              <div class="toggle-title" data-i18n="hma_title">自动对齐 HMA-OSS 作用域与 7 大内置预设</div>
-              <div id="hmaEnvMeta" class="toggle-desc" data-i18n="hma_checking">正在检测本机 HMA-OSS 数据目录与预设缓存...</div>
+              <div class="toggle-title" data-i18n="hma_title">自动对齐 HMA-OSS 规则与预设</div>
+              <div id="hmaEnvMeta" class="toggle-desc" data-i18n="hma_checking">正在检测本机 HMA-OSS 配置...</div>
             </div>
-            <span id="hmaProfileBadge" class="badge badge-gray">0 Profiles</span>
+            <span id="hmaProfileBadge" class="badge badge-gray">0 槽位</span>
           </div>
 
           <p class="hma-note" data-i18n="hma_note">
-            联合使用时，若 PackageManager 与 getpriority 可见应用不一致会导致露馅。导入 HMA-OSS 配置后，内核将为每个作用域应用建立 1:1 独立策略（自动解析 root_apps / xposed / sus_apps / detector_apps / shizuku_dhizuku / accessibility_apps / custom_rom 预设并融合本机 preset_cache_v2.json）。
+            导入 HMA-OSS 配置后，会自动解析预设与本机缓存，为每个作用域应用生成独立隐藏规则，保持两边可见应用一致。
           </p>
 
           <div class="hma-actions">
@@ -130,28 +130,28 @@
 
         <!-- Target Hiding Policy -->
         <div class="section-head">
-          <h2 data-i18n="sec_target_mode">目标 UID 隐藏策略</h2>
+          <h2 data-i18n="sec_target_mode">全局隐藏模式（未走 HMA 独立规则时生效）</h2>
         </div>
         <div class="card policy-group" id="targetModeGroup">
-          <label class="policy-option">
-            <input type="radio" name="targetMode" value="allowlist" />
-            <div class="policy-body">
-              <div class="policy-title-row">
-                <span class="policy-title" data-i18n="mode_allowlist_title">智能放行系统应用</span>
-                <span class="badge badge-blue" data-i18n="badge_recommended">推荐</span>
-              </div>
-              <p class="policy-desc" data-i18n="mode_allowlist_desc">自动放行所有预装系统应用 (SystemUI / Launcher / GMS 等)，避免 10000–19999 全黑扫描与系统应用金丝雀检测，同时隐藏其余第三方应用。</p>
-            </div>
-          </label>
-
           <label class="policy-option">
             <input type="radio" name="targetMode" value="blacklist" />
             <div class="policy-body">
               <div class="policy-title-row">
-                <span class="policy-title" data-i18n="mode_blacklist_title">精准黑名单隐藏</span>
-                <span class="badge badge-green" data-i18n="badge_stealth">最高隐蔽</span>
+                <span class="policy-title" data-i18n="mode_blacklist_title">黑名单模式（精准隐藏）</span>
+                <span class="badge badge-green" data-i18n="badge_recommended">推荐</span>
               </div>
-              <p class="policy-desc" data-i18n="mode_blacklist_desc">仅隐藏在「隐藏目标」中手动勾选的敏感应用 UID。包括隔离进程自检与可见应用探测在内全部无特征。</p>
+              <p class="policy-desc" data-i18n="mode_blacklist_desc">只隐藏「要隐藏的应用」里勾选的 App，其余全部正常可见。最直观、最隐蔽，不会误伤正常应用。</p>
+            </div>
+          </label>
+
+          <label class="policy-option">
+            <input type="radio" name="targetMode" value="allowlist" />
+            <div class="policy-body">
+              <div class="policy-title-row">
+                <span class="policy-title" data-i18n="mode_allowlist_title">白名单模式</span>
+                <span class="badge badge-blue" data-i18n="badge_allowlist">仅放行指定</span>
+              </div>
+              <p class="policy-desc" data-i18n="mode_allowlist_desc">隐藏所有第三方应用，仅放行系统应用（可选）与「白名单放行」里勾选的 App。</p>
             </div>
           </label>
 
@@ -159,10 +159,10 @@
             <input type="radio" name="targetMode" value="all" />
             <div class="policy-body">
               <div class="policy-title-row">
-                <span class="policy-title" data-i18n="mode_all_title">全局严格隐藏</span>
+                <span class="policy-title" data-i18n="mode_all_title">全部隐藏</span>
                 <span class="badge badge-amber" data-i18n="badge_legacy">严格</span>
               </div>
-              <p class="policy-desc" data-i18n="mode_all_desc">隐藏除自身外的全部常规应用 UID (10000–19999)，仅保留系统 UID (&lt;10000) 与隔离/沙盒目标。可能被全量扫描识别。</p>
+              <p class="policy-desc" data-i18n="mode_all_desc">无需勾选名单，直接隐藏除自身外的全部普通应用。易被全量扫描识别，仅作旧模式兼容。</p>
             </div>
           </label>
         </div>
@@ -216,10 +216,10 @@
             </label>
           </div>
 
-          <div class="toggle-row">
+          <div class="toggle-row" id="rowAutoAllowSystem">
             <div class="toggle-info">
-              <div class="toggle-title" data-i18n="opt_auto_sys_title">自动放行系统预装应用</div>
-              <div class="toggle-desc" data-i18n="opt_auto_sys_desc">在智能模式下自动将系统应用 (FLAG_SYSTEM) 同步至白名单</div>
+              <div class="toggle-title" data-i18n="opt_auto_sys_title">白名单自动放行系统应用</div>
+              <div class="toggle-desc" data-i18n="opt_auto_sys_desc">仅在白名单模式下生效：自动放行预装系统应用，避免系统金丝雀检测</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="optAutoAllowSystem" checked />
@@ -252,12 +252,14 @@
 
       <!-- TAB 2: APPS & UIDS -->
       <section id="tab-apps" class="tab-panel">
-        <!-- List selector -->
+        <div id="hmaAppsNotice" class="banner-info hidden"></div>
+
+        <!-- List selector (context-aware based on active mode & caller mode) -->
         <div class="pill-scroll" id="listTypeBar">
-          <button class="pill active" data-list="hide" type="button" data-i18n="list_hide">隐藏目标</button>
-          <button class="pill" data-list="allow" type="button" data-i18n="list_allow">可见放行</button>
-          <button class="pill" data-list="scope" type="button" data-i18n="list_scope">调用作用域</button>
-          <button class="pill" data-list="exempt" type="button" data-i18n="list_exempt">调用者豁免</button>
+          <button class="pill active" data-list="hide" type="button" data-i18n="list_hide">要隐藏的应用</button>
+          <button class="pill" data-list="allow" type="button" data-i18n="list_allow">白名单放行</button>
+          <button class="pill" data-list="scope" type="button" data-i18n="list_scope">受控应用</button>
+          <button class="pill" data-list="exempt" type="button" data-i18n="list_exempt">免过滤应用</button>
         </div>
 
         <div id="listHint" class="hint-card"></div>

@@ -1,3 +1,8 @@
+## v0.1.3 (versionCode 8)
+
+- Simplify WebUI UX: concise HMA-OSS import card (no verbose preset ID list), blacklist mode as clear default, context-aware list tabs that hide irrelevant allowlist/scope controls, and inline `HMA #slot` badges in the app list
+- Add `.gitattributes` to exclude WebUI assets from GitHub Linguist language statistics
+
 ## v0.1.2 (versionCode 7)
 
 - Fix raw branch patching on `CONFIG_CFI_CLANG=y` + `CONFIG_ARM64_BTI_KERNEL=y` kernels (unwrap `.cfi_jt` jump-table stubs and patch `gp_orig_find_user` trampoline directly with ±128MB direct `b` or long-range `x16` fallback), avoiding unnecessary fallback to `kprobe`

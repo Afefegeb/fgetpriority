@@ -1,7 +1,7 @@
 id=fgetpriority
 name=fgetpriority
-version=v0.1.2
-versionCode=7
+version=v0.1.3
+versionCode=8
 author=xx, frknkrc44, Afefegeb
 description=Kernel module to hide getpriority/ioprio UID probes with anti-detection UID policies and WebUI.
 updateJson=https://raw.githubusercontent.com/Afefegeb/fgetpriority/master/update.json

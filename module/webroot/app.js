@@ -21,22 +21,22 @@
       backend_raw: "Raw 分支热补丁",
       backend_kprobe: "Kprobe 回退模式",
       backend_none: "离线",
-      stat_hide: "显式隐藏",
-      stat_allow: "放行白名单",
-      stat_scope: "调用作用域",
-      stat_exempt: "豁免调用者",
+      stat_hide: "要隐藏",
+      stat_allow: "白名单",
+      stat_scope: "受控应用",
+      stat_exempt: "免过滤",
       btn_sync: "同步并立即应用",
       btn_reload_ko: "重载内核模块",
-      sec_target_mode: "目标 UID 隐藏策略",
-      mode_allowlist_title: "智能放行系统应用",
+      sec_target_mode: "全局隐藏模式（未走 HMA 独立规则时生效）",
+      mode_blacklist_title: "黑名单模式（精准隐藏）",
       badge_recommended: "推荐",
-      mode_allowlist_desc: "自动放行所有预装系统应用 (SystemUI / Launcher / GMS 等)，避免 10000–19999 全黑扫描与系统应用金丝雀检测，同时隐藏其余第三方应用。",
-      mode_blacklist_title: "精准黑名单隐藏",
-      badge_stealth: "最高隐蔽",
-      mode_blacklist_desc: "仅隐藏在「隐藏目标」中手动勾选的敏感应用 UID。包括隔离进程自检与可见应用探测在内全部无特征。",
-      mode_all_title: "全局严格隐藏",
+      mode_blacklist_desc: "只隐藏「要隐藏的应用」里勾选的 App，其余全部正常可见。最直观、最隐蔽，不会误伤正常应用。",
+      mode_allowlist_title: "白名单模式",
+      badge_allowlist: "仅放行指定",
+      mode_allowlist_desc: "隐藏所有第三方应用，仅放行系统应用（可选）与「白名单放行」里勾选的 App。",
+      mode_all_title: "全部隐藏",
       badge_legacy: "严格",
-      mode_all_desc: "隐藏除自身外的全部常规应用 UID (10000–19999)，仅保留系统 UID (<10000) 与隔离/沙盒目标。可能被全量扫描识别。",
+      mode_all_desc: "无需勾选名单，直接隐藏除自身外的全部普通应用。易被全量扫描识别，仅作旧模式兼容。",
       sec_uid_rules: "UID 防检测与隔离策略",
       opt_isolated_title: "过滤隔离进程调用者 (90000–99999 · 可选)",
       opt_isolated_desc: "默认关闭以防 isolatedProcess 反查宿主应用金丝雀；仅在隐藏优先于隐蔽性时按需开启",
@@ -46,21 +46,24 @@
       opt_cross_user_desc: "默认关闭；开启后隐藏跨 userId 目标（仍尊重白名单放行与同包名孪生进程）",
       opt_seccomp_title: "仅过滤启用 Seccomp 的进程",
       opt_seccomp_desc: "所有 Zygote 孵化的应用进程均启用 Seccomp，可避免误伤系统原生守护进程",
-      opt_auto_sys_title: "自动放行系统预装应用",
-      opt_auto_sys_desc: "在智能模式下自动将系统应用 (FLAG_SYSTEM) 同步至白名单",
+      opt_auto_sys_title: "白名单自动放行系统应用",
+      opt_auto_sys_desc: "仅在白名单模式下生效：自动放行预装系统应用，避免系统金丝雀检测",
       sec_caller_mode: "调用者作用域",
-      caller_all_title: "全部非特权应用（排除豁免列表）",
-      caller_all_desc: "对所有普通应用（及已启用的隔离/沙盒进程）生效，豁免列表中的应用不受限制。",
-      caller_scoped_title: "仅指定作用域应用",
-      caller_scoped_desc: "仅对「调用作用域」中选中的应用生效，其余应用完全直通原版系统调用。",
-      list_hide: "隐藏目标",
-      list_allow: "可见放行",
-      list_scope: "调用作用域",
-      list_exempt: "调用者豁免",
-      hint_hide: "「隐藏目标」优先级最高：在黑名单模式下隐藏此处勾选的应用；在智能模式下也可强制隐藏特定系统应用。",
-      hint_allow: "「可见放行」用于智能模式：勾选的应用对其他应用保持可见（可用于放行带隔离进程自检的应用或特定系统组件）。",
-      hint_scope: "「调用作用域」仅在调用者模式为「仅指定作用域应用」时生效：只有此处勾选的应用会受到过滤。",
-      hint_exempt: "「调用者豁免」在「全部非特权应用」模式下生效：此处勾选的应用调用 getpriority 时不会被过滤。",
+      caller_all_title: "全部普通应用（排除免过滤列表）",
+      caller_all_desc: "对所有普通应用生效，免过滤列表中的应用不受限制。",
+      caller_scoped_title: "仅指定受控应用",
+      caller_scoped_desc: "仅对 HMA-OSS 导入或「受控应用」中勾选的 App 生效，其余应用完全直通。",
+      list_hide: "要隐藏的应用",
+      list_hide_override: "强制隐藏（例外）",
+      list_allow: "白名单放行",
+      list_scope: "受控应用",
+      list_exempt: "免过滤应用",
+      hint_hide: "勾选你不想被别人查到的 App（例如 Root 管理器、框架、检测工具）。只有这里勾选的 App 会被隐藏。",
+      hint_hide_override: "白名单模式下的例外项：即使在系统应用或白名单里，勾选这里也会强制隐藏。",
+      hint_allow: "白名单模式下生效：勾选的 App 会保持可见，其余未勾选的第三方应用全部隐藏。",
+      hint_scope: "谁查 UID 会被拦截：只有勾选在这里（或带 HMA 槽位标记）的 App 会受到规则限制，其他 App 完全放行。",
+      hint_exempt: "谁查 UID 永远不被拦截：此处勾选的应用（如 HMA-OSS 管理器）始终直通原版系统调用。",
+      hma_apps_notice: "当前已启用 HMA-OSS 独立策略（{apps} 个应用走各自的 {profiles} 组内核规则）；下方为全局默认列表，仅需补充微调时修改。",
       search_placeholder: "搜索包名或 UID (如 10248)...",
       filter_all: "全部",
       filter_user: "第三方",
@@ -100,19 +103,19 @@
       toast_reset_ok: "已恢复默认配置并应用",
       sim_hidden: "隐藏（返回 -ESRCH）",
       sim_visible: "放行（返回真实优先级）",
-      sec_hma: "HMA-OSS 联合配置导入（防跨层露馅）",
-      hma_title: "自动对齐 HMA-OSS 作用域与 7 大内置预设",
-      hma_checking: "正在检测本机 HMA-OSS 数据目录与预设缓存...",
-      hma_note: "联合使用时，若 PackageManager 与 getpriority 可见应用不一致会导致露馅。导入 HMA-OSS 配置后，内核将为每个作用域应用建立 1:1 独立策略（自动解析 root_apps / xposed / sus_apps / detector_apps / shizuku_dhizuku / accessibility_apps / custom_rom 预设并融合本机 preset_cache_v2.json）。",
+      sec_hma: "HMA-OSS 配置导入",
+      hma_title: "自动对齐 HMA-OSS 规则与预设",
+      hma_checking: "正在检测本机 HMA-OSS 配置...",
+      hma_note: "导入 HMA-OSS 配置后，会自动解析预设与本机缓存，为每个作用域应用生成独立隐藏规则，保持两边可见应用一致。",
       btn_hma_live: "一键读取本机 HMA-OSS",
       btn_hma_file: "导入导出 JSON 文件",
       btn_hma_paste: "粘贴 JSON 导入",
       btn_hma_clear: "清除 HMA 独立策略",
       hma_paste_placeholder: "粘贴 HMA-OSS 导出的 config.json 内容...",
       btn_hma_parse: "解析并导入配置",
-      hma_found_full: "已检测到本机 HMA-OSS 配置与 preset_cache_v2.json 缓存",
-      hma_found_partial: "已检测到 HMA-OSS 目录（缓存或配置缺失，将结合内置规则解析）",
-      hma_not_found: "未检测到本机 HMA-OSS 目录，可导入导出的 JSON 文件（使用内置 7 大预设规则）",
+      hma_found_full: "已检测到本机 HMA-OSS 配置与预设缓存",
+      hma_found_partial: "已检测到 HMA-OSS 目录（将结合内置预设自动解析）",
+      hma_not_found: "未检测到本机 HMA-OSS 目录，可直接导入导出的 JSON（会自动解析预设）",
       hma_import_ok: "HMA-OSS 配置已导入并生成独立策略，请点击保存或已自动生效",
       hma_import_err: "HMA-OSS 导入失败：",
       hma_cleared: "已清除所有 HMA-OSS 独立策略槽"
@@ -136,16 +139,16 @@
       stat_exempt: "Exempt",
       btn_sync: "Sync & Apply Now",
       btn_reload_ko: "Reload Module",
-      sec_target_mode: "Target UID Policy",
-      mode_allowlist_title: "Smart System Allowlist",
+      sec_target_mode: "Global Hiding Mode (Fallback When No HMA Profile)",
+      mode_blacklist_title: "Blacklist Mode (Targeted)",
       badge_recommended: "Recommended",
-      mode_allowlist_desc: "Automatically keeps preinstalled system apps (SystemUI, Launcher, GMS, etc.) visible to defeat 10000-19999 zero-count scans and system canaries, while hiding third-party apps.",
-      mode_blacklist_title: "Targeted Blacklist",
-      badge_stealth: "Max Stealth",
-      mode_blacklist_desc: "Hides only explicitly selected sensitive apps. Passes every canary including isolated-to-host self probes.",
-      mode_all_title: "Strict Hide All",
+      mode_blacklist_desc: "Hides only apps selected in 'Apps to Hide'; everything else stays visible. Most intuitive and stealthy.",
+      mode_allowlist_title: "Whitelist Mode",
+      badge_allowlist: "Allow Only Listed",
+      mode_allowlist_desc: "Hides all third-party apps except system apps (optional) and apps in 'Allowed Apps'.",
+      mode_all_title: "Hide All Apps",
       badge_legacy: "Strict",
-      mode_all_desc: "Hides all regular app UIDs (10000-19999) except self, leaving system (<10000) and isolated/sandbox targets visible. Detectable by full-range scans.",
+      mode_all_desc: "Hides all regular apps except self with no list needed. Detectable by full-range scans.",
       sec_uid_rules: "UID Anti-Detection & Isolation",
       opt_isolated_title: "Filter Isolated Callers (90000-99999 · Opt-in)",
       opt_isolated_desc: "Off by default to prevent isolatedProcess->host canary detection; enable only if hiding outweighs stealth.",
@@ -155,21 +158,24 @@
       opt_cross_user_desc: "Off by default; when enabled, hides cross-user targets while still respecting allowlists and same-appId twins.",
       opt_seccomp_title: "Require Seccomp on Callers",
       opt_seccomp_desc: "Limits filtering to Zygote-spawned sandboxed apps and avoids native daemons.",
-      opt_auto_sys_title: "Auto-Allow System Apps",
-      opt_auto_sys_desc: "Automatically syncs preinstalled system apps (FLAG_SYSTEM) into the allowlist.",
+      opt_auto_sys_title: "Auto-Allow System Apps (Whitelist)",
+      opt_auto_sys_desc: "Applies only in Whitelist mode: keeps preinstalled system apps visible.",
       sec_caller_mode: "Caller Scope Mode",
-      caller_all_title: "All Unprivileged Apps (Except Exempt)",
-      caller_all_desc: "Applies to all regular apps (and enabled isolated/sandbox callers) except exempt callers.",
-      caller_scoped_title: "Scoped Callers Only",
-      caller_scoped_desc: "Only filters callers selected in the Scope list; all other apps pass through untouched.",
-      list_hide: "Hidden Targets",
-      list_allow: "Allowed Visible",
-      list_scope: "Caller Scope",
-      list_exempt: "Caller Exempt",
-      hint_hide: "Hidden Targets always take highest priority: hides checked apps in Blacklist mode, and can force-hide system apps in Smart mode.",
-      hint_allow: "Allowed Visible applies in Smart mode: checked apps remain visible to other apps (useful for apps with isolated self-probes).",
-      hint_scope: "Caller Scope applies when Caller Mode is 'Scoped Callers Only': only checked apps are filtered.",
-      hint_exempt: "Caller Exempt applies in 'All Unprivileged Apps' mode: checked callers are never filtered.",
+      caller_all_title: "All Regular Apps (Except Exempt)",
+      caller_all_desc: "Applies to all regular apps except those in 'Exempt Callers'.",
+      caller_scoped_title: "Controlled Apps Only",
+      caller_scoped_desc: "Only filters apps imported from HMA-OSS or checked in 'Controlled Apps'; all others pass through.",
+      list_hide: "Apps to Hide",
+      list_hide_override: "Force Hide (Override)",
+      list_allow: "Allowed Apps",
+      list_scope: "Controlled Apps",
+      list_exempt: "Exempt Callers",
+      hint_hide: "Select apps you want to hide from UID probes (e.g. root managers, frameworks, detectors).",
+      hint_hide_override: "Whitelist override: checked apps stay hidden even if they are system apps or allowlisted.",
+      hint_allow: "Whitelist mode: checked apps remain visible; all other third-party apps are hidden.",
+      hint_scope: "Who gets filtered: only apps checked here (or tagged with an HMA slot) are restricted.",
+      hint_exempt: "Who is never filtered: checked callers (e.g. HMA-OSS manager) always see real priorities.",
+      hma_apps_notice: "HMA-OSS per-app rules active ({apps} apps across {profiles} kernel slots). Lists below only affect global fallback rules.",
       search_placeholder: "Search package or UID (e.g. 10248)...",
       filter_all: "All",
       filter_user: "User",
@@ -209,19 +215,19 @@
       toast_reset_ok: "Defaults restored and applied",
       sim_hidden: "HIDDEN (-ESRCH)",
       sim_visible: "VISIBLE (Real Priority)",
-      sec_hma: "HMA-OSS Joint Import (Zero Cross-Layer Leak)",
-      hma_title: "Sync HMA-OSS Scopes & All 7 Built-in Presets",
-      hma_checking: "Checking local HMA-OSS data dir & preset cache...",
-      hma_note: "When paired with HMA-OSS, any mismatch between PackageManager and getpriority exposes hooks. Importing HMA-OSS compiles exact per-caller kernel profiles (resolving all 7 HMA-OSS presets + live preset_cache_v2.json).",
+      sec_hma: "HMA-OSS Config Import",
+      hma_title: "Sync HMA-OSS Rules & Presets",
+      hma_checking: "Checking local HMA-OSS config...",
+      hma_note: "Automatically resolves HMA-OSS presets and local cache to build per-app kernel rules matching PackageManager visibility.",
       btn_hma_live: "Read Local HMA-OSS",
       btn_hma_file: "Import Exported JSON",
       btn_hma_paste: "Paste JSON",
       btn_hma_clear: "Clear HMA Profiles",
       hma_paste_placeholder: "Paste exported HMA-OSS config.json here...",
       btn_hma_parse: "Parse & Import",
-      hma_found_full: "Detected local HMA-OSS config.json & preset_cache_v2.json",
-      hma_found_partial: "Detected HMA-OSS directory (will merge with built-in preset rules)",
-      hma_not_found: "Local HMA-OSS directory not found; import an exported JSON file using built-in preset rules",
+      hma_found_full: "Detected local HMA-OSS config and preset cache",
+      hma_found_partial: "Detected HMA-OSS directory (will auto-resolve presets)",
+      hma_not_found: "Local HMA-OSS directory not found; import an exported JSON file (presets auto-resolved)",
       hma_import_ok: "HMA-OSS rules imported and applied to kernel",
       hma_import_err: "HMA-OSS import failed: ",
       hma_cleared: "Cleared all per-caller HMA-OSS profiles"
@@ -242,7 +248,7 @@
 
   const defaultConfig = () => ({
     enabled: true,
-    mode: "allowlist",
+    mode: "blacklist",
     caller_mode: "all",
     filter_isolated: false,
     filter_sandbox: false,
@@ -279,6 +285,7 @@
       el.setAttribute("placeholder", t(el.getAttribute("data-i18n-placeholder")));
     });
     $("langBtn").textContent = lang === "zh" ? "EN" : "中";
+    syncModeVisibility();
     updateListHint();
     renderStatus();
     renderHmaPanel();
@@ -573,7 +580,9 @@
     const pCount = (config.profiles || []).length;
     const bCount = (config.bindings ? config.bindings.size : 0) + (config.bind_uid ? config.bind_uid.size : 0);
     badge.className = `badge ${pCount > 0 ? "badge-green" : "badge-gray"}`;
-    badge.textContent = pCount > 0 ? `${pCount} Profiles · ${bCount} Apps` : "0 Profiles";
+    badge.textContent = pCount > 0
+      ? (lang === "zh" ? `${pCount} 槽位 · ${bCount} 应用` : `${pCount} Slots · ${bCount} Apps`)
+      : (lang === "zh" ? "未导入" : "None");
     clearBtn.classList.toggle("hidden", pCount === 0 && bCount === 0);
 
     const box = $("hmaSummaryBox");
@@ -583,21 +592,67 @@
     }
     box.classList.remove("hidden");
     const s = lastHmaSummary;
-    const presetBadges = Object.entries(s.presetCounts || {})
-      .map(([k, v]) => `<span class="badge ${v > 0 ? "badge-blue" : "badge-gray"}">${k}: ${v}</span>`)
-      .join("");
     const warnsHtml = (s.warnings || [])
       .map((w) => `<div class="hma-warn">! ${w.replace(/</g, "&lt;")}</div>`)
       .join("");
     box.innerHTML = `
-      <div class="hma-summary-title">${lang === "zh" ? "HMA-OSS 规则编译完成" : "HMA-OSS Rules Compiled"}</div>
+      <div class="hma-summary-title">${lang === "zh" ? "HMA-OSS 配置已同步" : "HMA-OSS Rules Synced"}</div>
       <div>${lang === "zh"
-        ? `作用域 ${s.totalScopes} 个（黑名单 ${s.blacklistScopes} / 白名单 ${s.whitelistScopes}）→ 合并为 ${s.profileSlotsUsed}/${s.maxProfileSlots} 个内核独立策略槽；隔离进程隐藏集 ${s.globalIsolatedHideCount} 项；实时预设缓存：${s.hasLiveCache ? "已融合" : "未找到（仅内置规则）"}`
-        : `Scopes: ${s.totalScopes} (blacklist ${s.blacklistScopes} / whitelist ${s.whitelistScopes}) -> ${s.profileSlotsUsed}/${s.maxProfileSlots} kernel profiles; isolated hide set: ${s.globalIsolatedHideCount}; live preset cache: ${s.hasLiveCache ? "merged" : "not found"}`
+        ? `已解析 ${s.totalScopes} 个作用域应用（合并为 ${s.profileSlotsUsed}/${s.maxProfileSlots} 个内核策略槽），预设缓存：${s.hasLiveCache ? "已融合本机缓存" : "使用内置预设"}`
+        : `Resolved ${s.totalScopes} scoped apps (${s.profileSlotsUsed}/${s.maxProfileSlots} kernel slots); preset cache: ${s.hasLiveCache ? "live cache merged" : "built-in presets"}`
       }</div>
-      <div class="hma-preset-pills">${presetBadges}</div>
       ${warnsHtml}
     `;
+  }
+
+  function syncModeVisibility() {
+    const rowAutoSys = $("rowAutoAllowSystem");
+    if (rowAutoSys) {
+      rowAutoSys.classList.toggle("hidden", config.mode !== "allowlist");
+    }
+
+    const visibleLists = {
+      hide: config.mode !== "all",
+      allow: config.mode === "allowlist",
+      scope: config.caller_mode === "scoped",
+      exempt: true
+    };
+
+    const pills = Array.from(document.querySelectorAll("#listTypeBar .pill"));
+    let firstVisible = null;
+    for (const btn of pills) {
+      const lt = btn.getAttribute("data-list");
+      const show = !!visibleLists[lt];
+      btn.classList.toggle("hidden", !show);
+      if (show && !firstVisible) firstVisible = lt;
+      if (lt === "hide") {
+        btn.textContent = config.mode === "allowlist" ? t("list_hide_override") : t("list_hide");
+      }
+    }
+
+    if (!visibleLists[currentListType] && firstVisible) {
+      currentListType = firstVisible;
+      renderedLimit = PAGE_SIZE;
+    }
+    for (const btn of pills) {
+      btn.classList.toggle("active", btn.getAttribute("data-list") === currentListType);
+    }
+
+    const notice = $("hmaAppsNotice");
+    if (notice) {
+      const pCount = (config.profiles || []).length;
+      const bCount = (config.bindings ? config.bindings.size : 0) + (config.bind_uid ? config.bind_uid.size : 0);
+      if (pCount > 0) {
+        notice.textContent = t("hma_apps_notice")
+          .replace("{apps}", String(bCount))
+          .replace("{profiles}", String(pCount));
+        notice.classList.remove("hidden");
+      } else {
+        notice.classList.add("hidden");
+      }
+    }
+
+    updateListHint();
   }
 
   function renderControlsFromConfig() {
@@ -615,6 +670,7 @@
       r.checked = r.value === config.caller_mode;
     });
 
+    syncModeVisibility();
     renderManualUidTags();
     renderAppList();
     renderHmaPanel();
@@ -622,7 +678,10 @@
   }
 
   function updateListHint() {
-    $("listHint").textContent = t(`hint_${currentListType}`);
+    const key = (currentListType === "hide" && config.mode === "allowlist")
+      ? "hint_hide_override"
+      : `hint_${currentListType}`;
+    $("listHint").textContent = t(key);
     $("btnPresetSensitive").classList.toggle("hidden", currentListType !== "hide");
   }
 
@@ -721,6 +780,12 @@
 
       sub.appendChild(uidChip);
       sub.appendChild(badge);
+      if (config.bindings && config.bindings.has(app.pkg)) {
+        const hmaTag = document.createElement("span");
+        hmaTag.className = "badge badge-green";
+        hmaTag.textContent = `HMA #${config.bindings.get(app.pkg)}`;
+        sub.appendChild(hmaTag);
+      }
       meta.appendChild(pkgEl);
       meta.appendChild(sub);
 
@@ -1044,6 +1109,9 @@
         if (r.checked) {
           config.mode = r.value;
           setDirty(true);
+          syncModeVisibility();
+          renderManualUidTags();
+          renderAppList();
           renderSimulator();
         }
       });
@@ -1054,6 +1122,9 @@
         if (r.checked) {
           config.caller_mode = r.value;
           setDirty(true);
+          syncModeVisibility();
+          renderManualUidTags();
+          renderAppList();
           renderSimulator();
         }
       });
