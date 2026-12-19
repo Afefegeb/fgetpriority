@@ -481,16 +481,37 @@
       perCaller.push({ caller, mode, profSys, hidden, allow });
     }
 
-    // Build globalIsolatedHide as the strict INTERSECTION of hidden targets across ALL scopes
-    // (excluding scope callers themselves). If any scope has an empty hidden set, the strict
-    // intersection is empty so isolated callers will never over-hide beyond a scope's rules.
+    // Build globalIsolatedHide as the strict semantic INTERSECTION of hidden targets across
+    // ALL scopes (excluding scope callers themselves). For whitelist-mode scopes, a package is
+    // effectively hidden unless it is explicitly allowed (or is a system app with profSys=true),
+    // preventing a single whitelist scope with an empty `hidden` set from zeroing out the intersection.
+    const sysPkgSet = new Set((installedApps || []).filter((a) => a.isSystem).map((a) => a.pkg));
+    const entryHidesPkg = (entry, p) => {
+      if (entry.hidden.has(p)) return true;
+      if (entry.mode === "allowlist") {
+        if (entry.allow.has(p)) return false;
+        if (entry.profSys && sysPkgSet.has(p)) return false;
+        return true;
+      }
+      return false;
+    };
+
     const globalIsolatedHide = new Set();
     if (perCaller.length > 0) {
-      const common = new Set(perCaller[0].hidden);
-      for (let i = 1; i < perCaller.length && common.size > 0; i++) {
-        const cur = perCaller[i].hidden;
+      const firstBlacklist = perCaller.find((e) => e.mode !== "allowlist");
+      const common = new Set();
+      if (firstBlacklist) {
+        for (const p of firstBlacklist.hidden) common.add(p);
+      } else {
+        for (const p of perCaller[0].hidden) common.add(p);
+        for (const p of installedSet) {
+          if (entryHidesPkg(perCaller[0], p)) common.add(p);
+        }
+      }
+      for (let i = 0; i < perCaller.length && common.size > 0; i++) {
+        const cur = perCaller[i];
         for (const p of Array.from(common)) {
-          if (!cur.has(p)) common.delete(p);
+          if (!entryHidesPkg(cur, p)) common.delete(p);
         }
       }
       for (const p of common) {

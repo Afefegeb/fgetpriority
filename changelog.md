@@ -1,3 +1,10 @@
+## v0.1.4 (versionCode 9)
+
+- Automatically overlay global hidden apps/UIDs (`hide_pkg` / `hide_uid`) onto all HMA-OSS per-caller policy slots (slots 1..32), making it easy to supplement apps hidden by OS privacy space / built-in app hiding
+- Fix `hma_presets.js` semantic intersection for whitelist-mode scopes so a whitelist scope no longer zeroes out the global isolated hide set
+- Kernel hot-path hardening: 64-byte cache-line alignment for `fgp_profile` interleaved `{hidden, allow}` words and arithmetic branchless UID checks
+- Update `README.md` and add `README_zh-CN.md` with OS privacy space usage notes
+
 ## v0.1.3 (versionCode 8)
 
 - Simplify WebUI UX: concise HMA-OSS import card (no verbose preset ID list), blacklist mode as clear default, context-aware list tabs that hide irrelevant allowlist/scope controls, and inline `HMA #slot` badges in the app list

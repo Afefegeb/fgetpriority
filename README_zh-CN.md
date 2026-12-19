@@ -1,0 +1,42 @@
+# fgetpriority
+
+[English](README.md) | 简体中文
+
+面向 ARM64 GKI 内核的轻量级 LKM 与 KernelSU 模块，用于对 `getpriority` / `setpriority` / `ioprio_get` / `ioprio_set` 的 UID 可见性进行按调用者精细过滤。
+
+## 核心特性
+
+- **按调用者独立 UID 策略引擎**：
+  - **黑名单模式（默认推荐）**：仅隐藏「要隐藏的应用」列表中的目标，其余应用完全保持正常可见。
+  - **白名单模式**：隐藏第三方应用，仅放行系统应用（可选）与白名单列表中的应用。
+  - **全部隐藏模式**：兼容旧版全量隐藏除自身外的 `[10000, 19999]` 常规应用 UID。
+  - 内核内置 32 个去重策略槽位（`O(1)` 无锁查表），不同调用者可独立使用各自的黑/白名单规则。
+- **一致性与安全默认项**：
+  - 隔离进程（`90000..99999`）、SDK 沙盒（`20000..29999`）与跨用户过滤默认关闭，按需在 WebUI 开启；非应用目标 UID 保持正常可见。
+  - 双缓冲影子状态 + 原子事务提交（`TX_BEGIN` / `TX_COMMIT`），重载或保存配置期间不会产生临时全隐藏或半更新状态。
+- **低开销内核 Hook**：
+  - **Raw 分支热补丁（优先）**：仅原地改写 4 个优先级系统调用内的 `bl find_user` 指令，零异常开销；支持解包 Clang CFI/BTI `.cfi_jt` 跳表桩与 LTO 薄包装函数，热路径采用 64 字节缓存行对齐与无分支算术查表。
+  - **Kprobe 自动兜底**：当模块超出 ARM64 `BL` ±128MB 跳转范围或特殊内核不支持时，自动回退到限定优先级系统调用（含原生 64 位与 32 位 compat）的 `find_user` kprobe。
+- **HMA-OSS 规则同步**：
+  - WebUI 支持一键读取本机 [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) 配置或导入导出 JSON，自动解析内置预设并融合本机预设缓存（`preset_cache_v2.json`），为各作用域应用生成独立内核策略槽。
+  - 在 WebUI「要隐藏的应用」中手动添加的包名或 UID，会**自动叠加生效到所有 HMA-OSS 策略槽**。
+- **无节点控制与离线 WebUI**：
+  - 通过静态无 libc 工具 `fgpctl` 经 root 寄存器协议下发配置，不创建任何 `/proc`、`/sys`、`/dev` 控制节点。
+  - 内置类白色离线 KernelSU WebUI（`module/webroot/`），支持应用/UID 管理、规则模拟与 KernelSU 官方在线更新检测（`updateJson`）。
+
+## 使用方法
+
+1. 从 [Releases](https://github.com/Afefegeb/fgetpriority/releases) 下载模块压缩包（自动构建覆盖 ARM64 GKI `android12-5.10` ~ `android17-6.18`），在 KernelSU 中刷入并重启。
+2. 在 KernelSU 中打开本模块 WebUI。
+3. 若配合 **HMA-OSS** 使用，点击 **「一键读取本机 HMA-OSS」**（或导入导出的 JSON 文件）即可自动生成分应用规则并生效；也可直接在「应用与 UID」页面手动勾选配置并保存。
+
+> **关于系统隐私空间 / 自带应用隐藏的提示**：
+> 如果某些应用仅通过手机系统自带的**隐私空间**或**应用隐藏**功能进行了隐藏，而没有加入 HMA-OSS 的模板或配置中，HMA-OSS 的 `config.json` 并不会记录这些应用。导入 HMA-OSS 后，若这些正在后台运行的应用仍在 UID 优先级查询中被扫到，你可以：
+> 1. 在 HMA-OSS 对应模板中补充勾选这些应用后，回到本模块 WebUI 重新点击「一键读取本机 HMA-OSS」；或
+> 2. 直接在本模块 WebUI 的 **「应用与 UID → 要隐藏的应用」** 中手动勾选对应应用（或添加其 UID）并保存——全局隐藏列表会自动叠加生效到所有 HMA-OSS 策略槽中，无需改动 HMA-OSS 原配置。
+
+## 致谢
+
+- [backslashxx](https://github.com/backslashxx) - 原项目作者
+- [KodateMitsuru](https://github.com/KodateMitsuru) - LKM 安装脚本与相关贡献
+- [frknkrc44/HMA-OSS](https://github.com/frknkrc44/HMA-OSS) - HMA-OSS 预设与配置结构参考

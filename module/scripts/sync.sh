@@ -336,6 +336,9 @@ compile_and_apply() {
 				if (prof_sys[s] == 1) {
 					for (u in sys_uids) prof_allow[s SUBSEP u] = 1
 				}
+				for (u in hide_uids) {
+					prof_hide[s SUBSEP u] = 1
+				}
 				for (key in prof_allow) {
 					split(key, parts, SUBSEP)
 					if (parts[1] + 0 == s) print "allow " parts[2]

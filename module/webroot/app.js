@@ -58,12 +58,12 @@
       list_allow: "白名单放行",
       list_scope: "受控应用",
       list_exempt: "免过滤应用",
-      hint_hide: "勾选你不想被别人查到的 App（例如 Root 管理器、框架、检测工具）。只有这里勾选的 App 会被隐藏。",
-      hint_hide_override: "白名单模式下的例外项：即使在系统应用或白名单里，勾选这里也会强制隐藏。",
+      hint_hide: "勾选你不想被别人查到的 App（例如 Root 管理器、框架、或系统隐私空间里的应用）。此处勾选的 App/UID 会自动叠加到所有 HMA-OSS 策略槽中生效。",
+      hint_hide_override: "白名单模式下的例外项：即使在系统应用或白名单里，勾选这里也会强制隐藏，并同步叠加到所有 HMA-OSS 策略槽。",
       hint_allow: "白名单模式下生效：勾选的 App 会保持可见，其余未勾选的第三方应用全部隐藏。",
       hint_scope: "谁查 UID 会被拦截：只有勾选在这里（或带 HMA 槽位标记）的 App 会受到规则限制，其他 App 完全放行。",
       hint_exempt: "谁查 UID 永远不被拦截：此处勾选的应用（如 HMA-OSS 管理器）始终直通原版系统调用。",
-      hma_apps_notice: "当前已启用 HMA-OSS 独立策略（{apps} 个应用走各自的 {profiles} 组内核规则）；下方为全局默认列表，仅需补充微调时修改。",
+      hma_apps_notice: "当前已启用 HMA-OSS 独立策略（{apps} 个应用走各自的 {profiles} 组内核规则）；在下方「要隐藏的应用」里手动添加的包或 UID 会自动叠加到全部 HMA 策略槽。",
       search_placeholder: "搜索包名或 UID (如 10248)...",
       filter_all: "全部",
       filter_user: "第三方",
@@ -170,12 +170,12 @@
       list_allow: "Allowed Apps",
       list_scope: "Controlled Apps",
       list_exempt: "Exempt Callers",
-      hint_hide: "Select apps you want to hide from UID probes (e.g. root managers, frameworks, detectors).",
-      hint_hide_override: "Whitelist override: checked apps stay hidden even if they are system apps or allowlisted.",
+      hint_hide: "Select apps/UIDs to hide from UID probes (e.g. root managers, frameworks, or OS privacy-space apps). Entries here automatically overlay onto all HMA-OSS policy slots.",
+      hint_hide_override: "Whitelist override: checked apps stay hidden even if system/allowlisted, and automatically overlay onto all HMA-OSS policy slots.",
       hint_allow: "Whitelist mode: checked apps remain visible; all other third-party apps are hidden.",
       hint_scope: "Who gets filtered: only apps checked here (or tagged with an HMA slot) are restricted.",
       hint_exempt: "Who is never filtered: checked callers (e.g. HMA-OSS manager) always see real priorities.",
-      hma_apps_notice: "HMA-OSS per-app rules active ({apps} apps across {profiles} kernel slots). Lists below only affect global fallback rules.",
+      hma_apps_notice: "HMA-OSS per-app rules active ({apps} apps across {profiles} kernel slots). Entries added in 'Apps to Hide' below automatically overlay onto all HMA slots.",
       search_placeholder: "Search package or UID (e.g. 10248)...",
       filter_all: "All",
       filter_user: "User",
@@ -878,6 +878,7 @@
       if (prof) {
         const pHide = new Set(prof.hide_uid || []);
         const pAllow = new Set(prof.allow_uid || []);
+        for (const u of hiddenSet) pHide.add(u);
         if (prof.profSys) for (const u of sysUids) pAllow.add(u);
         for (const p of (prof.hide_pkg || [])) if (pkgToUid.has(p)) pHide.add(pkgToUid.get(p));
         for (const p of (prof.allow_pkg || [])) if (pkgToUid.has(p)) pAllow.add(pkgToUid.get(p));
