@@ -42,6 +42,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include "zygisk.hpp"
@@ -65,6 +66,7 @@ static constexpr uint64_t kFgpCtlResMask      = 0xFFFFFFFF00000000ULL;
 static constexpr uint32_t kReportFlagChildZygote = 1U << 0;
 
 struct IsoReport {
+    uint32_t seq;
     uint32_t iso_uid;
     uint32_t flags;
     char app_data_dir[256];
@@ -258,8 +260,9 @@ using namespace fgp_iso;
 static constexpr const char *kDisableFlagPath = "/data/adb/fgetpriority/disable_zygisk";
 static constexpr const char *kPackagesListPath = "/data/system/packages.list";
 static constexpr int kFdCacheSize = 1024;
-static constexpr int kMaxTrackedZygoteFds = 16;
-static constexpr int kCompanionTimeoutMs = 50;
+static constexpr int kMaxTrackedZygoteFds = 64;
+static constexpr int kCompanionTimeoutMs = 250;
+static constexpr uint32_t kMaxConsecutiveTimeouts = 8;
 
 enum FdClass : uint8_t {
     kFdUnknown = 0,
@@ -267,13 +270,23 @@ enum FdClass : uint8_t {
     kFdZygote  = 2,
 };
 
+enum class IoResult : uint8_t {
+    kOk = 0,
+    kTimeout = 1,
+    kBroken = 2,
+};
+
 struct TrackedSlot {
     bool active;
     int fd;
+    uint64_t last_used;
     StreamParser parser;
 };
 
 static int g_comp_fd = -1;
+static uint32_t g_report_seq = 0;
+static uint32_t g_unacked = 0;
+static uint64_t g_use_seq = 0;
 static pthread_mutex_t g_ipc_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_fd_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_fd_class[kFdCacheSize];
@@ -286,49 +299,78 @@ static ssize_t (*g_orig_sendmsg)(int, const struct msghdr *, int) = nullptr;
 static ssize_t (*g_orig_send)(int, const void *, size_t, int) = nullptr;
 static ssize_t (*g_orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = nullptr;
 static ssize_t (*g_orig_write)(int, const void *, size_t) = nullptr;
+static ssize_t (*g_orig_writev)(int, const struct iovec *, int) = nullptr;
 
-static bool write_all_timeout(int fd, const void *buf, size_t len, int timeout_ms) {
+static IoResult write_all_timeout(int fd, const void *buf, size_t len, int timeout_ms) {
     const auto *p = static_cast<const uint8_t *>(buf);
     size_t off = 0;
     while (off < len) {
         pollfd pfd{fd, POLLOUT, 0};
         int r = poll(&pfd, 1, timeout_ms);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+        if (r == 0) return IoResult::kTimeout;
+        if (r < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return IoResult::kBroken;
         ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
+        if (n <= 0) return IoResult::kBroken;
         off += static_cast<size_t>(n);
     }
-    return true;
+    return IoResult::kOk;
 }
 
-static bool read_all_timeout(int fd, void *buf, size_t len, int timeout_ms) {
+static IoResult read_all_timeout(int fd, void *buf, size_t len, int timeout_ms) {
     auto *p = static_cast<uint8_t *>(buf);
     size_t off = 0;
     while (off < len) {
         pollfd pfd{fd, POLLIN, 0};
         int r = poll(&pfd, 1, timeout_ms);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
+        if (r == 0) return IoResult::kTimeout;
+        if (r < 0) return IoResult::kBroken;
         ssize_t n = recv(fd, p + off, len - off, 0);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
+        if (n <= 0) return IoResult::kBroken;
         off += static_cast<size_t>(n);
     }
-    return true;
+    return IoResult::kOk;
 }
 
-static void report_to_companion(const IsoReport &rep) {
+static void report_to_companion(IsoReport rep) {
     pthread_mutex_lock(&g_ipc_mu);
     int cfd = __atomic_load_n(&g_comp_fd, __ATOMIC_ACQUIRE);
     if (cfd >= 0) {
-        char ack = 0;
-        if (!write_all_timeout(cfd, &rep, sizeof(rep), kCompanionTimeoutMs) ||
-            !read_all_timeout(cfd, &ack, 1, kCompanionTimeoutMs)) {
-            /* Companion died or timed out; close cleanly so we never stall system_server */
+        rep.seq = ++g_report_seq;
+        IoResult wr = write_all_timeout(cfd, &rep, sizeof(rep), kCompanionTimeoutMs);
+        if (wr != IoResult::kOk) {
+            /* Partial/failed write desynchronizes stream; close cleanly */
             close(cfd);
             __atomic_store_n(&g_comp_fd, -1, __ATOMIC_RELEASE);
+            g_unacked = 0;
+            pthread_mutex_unlock(&g_ipc_mu);
+            return;
+        }
+
+        /* Drain any late ACKs from earlier transient timeouts until we see rep.seq */
+        for (;;) {
+            uint32_t ack_seq = 0;
+            IoResult rd = read_all_timeout(cfd, &ack_seq, sizeof(ack_seq), kCompanionTimeoutMs);
+            if (rd == IoResult::kOk) {
+                g_unacked = 0;
+                if (ack_seq == rep.seq) break;
+                if (ack_seq > rep.seq) {
+                    /* Out-of-order stream corruption; close cleanly */
+                    close(cfd);
+                    __atomic_store_n(&g_comp_fd, -1, __ATOMIC_RELEASE);
+                    break;
+                }
+                continue; /* Stale ACK from an earlier timed-out report; keep draining */
+            }
+            if (rd == IoResult::kBroken || ++g_unacked >= kMaxConsecutiveTimeouts) {
+                close(cfd);
+                __atomic_store_n(&g_comp_fd, -1, __ATOMIC_RELEASE);
+                g_unacked = 0;
+            }
+            break;
         }
     }
     pthread_mutex_unlock(&g_ipc_mu);
@@ -336,18 +378,33 @@ static void report_to_companion(const IsoReport &rep) {
 
 static TrackedSlot *find_or_alloc_slot_locked(int fd) {
     TrackedSlot *empty = nullptr;
+    TrackedSlot *lru_idle = nullptr;
+    TrackedSlot *lru_any = nullptr;
+
     for (int i = 0; i < kMaxTrackedZygoteFds; i++) {
-        if (g_slots[i].active && g_slots[i].fd == fd) return &g_slots[i];
-        if (!g_slots[i].active && !empty) empty = &g_slots[i];
+        if (g_slots[i].active && g_slots[i].fd == fd) {
+            g_slots[i].last_used = ++g_use_seq;
+            return &g_slots[i];
+        }
+        if (!g_slots[i].active) {
+            if (!empty) empty = &g_slots[i];
+        } else {
+            if (g_slots[i].parser.remaining == 0 &&
+                (!lru_idle || g_slots[i].last_used < lru_idle->last_used)) {
+                lru_idle = &g_slots[i];
+            }
+            if (!lru_any || g_slots[i].last_used < lru_any->last_used) {
+                lru_any = &g_slots[i];
+            }
+        }
     }
-    if (!empty) {
-        /* Evict oldest slot 0 if somehow >16 simultaneous zygote sockets */
-        empty = &g_slots[0];
-    }
-    empty->active = true;
-    empty->fd = fd;
-    empty->parser.reset_all();
-    return empty;
+
+    TrackedSlot *victim = empty ? empty : (lru_idle ? lru_idle : lru_any);
+    victim->active = true;
+    victim->fd = fd;
+    victim->last_used = ++g_use_seq;
+    victim->parser.reset_all();
+    return victim;
 }
 
 static void drop_fd_locked(int fd) {
@@ -469,6 +526,17 @@ static ssize_t hook_write(int fd, const void *buf, size_t len) {
     return g_orig_write(fd, buf, len);
 }
 
+static ssize_t hook_writev(int fd, const struct iovec *iov, int iovcnt) {
+    if (!g_in_hook && iov && iovcnt > 0) {
+        g_in_hook = true;
+        for (int i = 0; i < iovcnt; i++) {
+            inspect_bytes(fd, iov[i].iov_base, iov[i].iov_len);
+        }
+        g_in_hook = false;
+    }
+    return g_orig_writev(fd, iov, iovcnt);
+}
+
 static bool find_runtime_dev_ino(dev_t *out_dev, ino_t *out_ino) {
     FILE *fp = std::fopen("/proc/self/maps", "re");
     if (!fp) return false;
@@ -514,8 +582,8 @@ public:
 
         char hello = 'H';
         char reply = 0;
-        if (!write_all_timeout(fd, &hello, 1, 200) ||
-            !read_all_timeout(fd, &reply, 1, 200) ||
+        if (write_all_timeout(fd, &hello, 1, 200) != IoResult::kOk ||
+            read_all_timeout(fd, &reply, 1, 200) != IoResult::kOk ||
             reply != 'E') {
             close(fd);
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
@@ -549,7 +617,9 @@ public:
                               reinterpret_cast<void **>(&g_orig_sendto));
         api_->pltHookRegister(dev, ino, "write", reinterpret_cast<void *>(hook_write),
                               reinterpret_cast<void **>(&g_orig_write));
-        if (!api_->pltHookCommit() || (!g_orig_sendmsg && !g_orig_write && !g_orig_send)) {
+        api_->pltHookRegister(dev, ino, "writev", reinterpret_cast<void *>(hook_writev),
+                              reinterpret_cast<void **>(&g_orig_writev));
+        if (!api_->pltHookCommit() || (!g_orig_sendmsg && !g_orig_write && !g_orig_writev && !g_orig_send)) {
             int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
             if (cfd >= 0) close(cfd);
         }
@@ -646,19 +716,22 @@ static uint32_t resolve_host_appid(const IsoReport &rep) {
     return 0;
 }
 
-static bool push_iso_host_to_kernel(uint32_t iso_appid, uint32_t host_appid) {
-    if (!is_isolated_appid(iso_appid)) return false;
+static bool push_iso_host_to_kernel(uint32_t iso_uid, uint32_t host_appid) {
+    uint32_t iso_user = iso_uid / kUserOffset;
+    uint32_t iso_appid = iso_uid - iso_user * kUserOffset;
+    if (iso_user > 2000U || !is_isolated_appid(iso_appid)) return false;
     if (host_appid != 0 && !is_regular_appid(host_appid)) return false;
 
     uint32_t arg = kFgpIsoHostArgBase + (iso_appid - kMinIsoUid);
     uint32_t cmd = kFgpCtlMagic | (kFgpOpSetCallerMode << 16) | (arg & 0xFFFFU);
+    uint64_t x3_val = (static_cast<uint64_t>(iso_user) << 16) | static_cast<uint64_t>(host_appid);
 
 #if defined(__aarch64__)
     register long x8 __asm__("x8") = __NR_getpriority;
     register long x0 __asm__("x0") = 2L; /* PRIO_USER */
     register long x1 __asm__("x1") = static_cast<long>(static_cast<uint64_t>(cmd));
     register uint64_t x2 __asm__("x2") = kFgpCtlInMagic;
-    register uint64_t x3 __asm__("x3") = static_cast<uint64_t>(host_appid);
+    register uint64_t x3 __asm__("x3") = x3_val;
     __asm__ volatile("svc #0"
                      : "+r"(x0), "+r"(x2)
                      : "r"(x8), "r"(x1), "r"(x3)
@@ -666,13 +739,14 @@ static bool push_iso_host_to_kernel(uint32_t iso_appid, uint32_t host_appid) {
     return (x2 & kFgpCtlResMask) == kFgpCtlAckMagic;
 #else
     (void)cmd;
+    (void)x3_val;
     return false;
 #endif
 }
 
 static void fgp_companion_handler(int fd) {
     char hello = 0;
-    if (!read_all_timeout(fd, &hello, 1, 500) || hello != 'H') return;
+    if (read_all_timeout(fd, &hello, 1, 500) != IoResult::kOk || hello != 'H') return;
 
     if (access(kDisableFlagPath, F_OK) == 0) {
         char dis = 'D';
@@ -681,7 +755,12 @@ static void fgp_companion_handler(int fd) {
     }
 
     char en = 'E';
-    if (!write_all_timeout(fd, &en, 1, 200)) return;
+    if (write_all_timeout(fd, &en, 1, 200) != IoResult::kOk) return;
+
+    /* Pre-warm packages.list cache during boot before the first isolated launch */
+    pthread_mutex_lock(&g_pkg_mu);
+    reload_packages_list_locked();
+    pthread_mutex_unlock(&g_pkg_mu);
 
     /* Serve system_server IsoReport messages until system_server exits (EOF) */
     for (;;) {
@@ -691,7 +770,7 @@ static void fgp_companion_handler(int fd) {
         if (r <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
 
         IsoReport rep{};
-        if (!read_all_timeout(fd, &rep, sizeof(rep), 200)) break;
+        if (read_all_timeout(fd, &rep, sizeof(rep), 500) != IoResult::kOk) break;
         rep.app_data_dir[sizeof(rep.app_data_dir) - 1] = '\0';
         rep.nice_name[sizeof(rep.nice_name) - 1] = '\0';
 
@@ -699,11 +778,11 @@ static void fgp_companion_handler(int fd) {
         if (is_isolated_appid(iso_app)) {
             uint32_t host_app = resolve_host_appid(rep);
             /* Always write (including 0) to clear any stale UID reuse entry */
-            (void)push_iso_host_to_kernel(iso_app, host_app);
+            (void)push_iso_host_to_kernel(rep.iso_uid, host_app);
         }
 
-        char ack = 'K';
-        if (!write_all_timeout(fd, &ack, 1, 200)) break;
+        uint32_t ack_seq = rep.seq;
+        if (write_all_timeout(fd, &ack_seq, sizeof(ack_seq), 500) != IoResult::kOk) break;
     }
 }
 

@@ -39,7 +39,7 @@
       mode_all_desc: "无需勾选名单，直接隐藏除自身外的全部普通应用。易被全量扫描识别，仅作旧模式兼容。",
       sec_uid_rules: "UID 防检测与隔离策略",
       opt_isolated_title: "过滤隔离进程调用者 (90000–99999 · 实验性)",
-      opt_isolated_desc: "默认关闭；开启后配合 system_server 桥接精准继承宿主策略槽并放行宿主自身，未映射时回退全局规则",
+      opt_isolated_desc: "默认关闭；开启后配合 system_server 桥接精准继承宿主策略槽并放行宿主自身，未映射时安全直通不误杀",
       opt_sandbox_title: "过滤 SDK 沙盒调用者 (20000–29999)",
       opt_sandbox_desc: "默认开启：按宿主 AppID (UID - 10000) 精准继承宿主策略槽并始终放行宿主自身",
       opt_cross_user_title: "隐藏跨用户进程 (多用户 / 双开 / 工作资料 · 可选)",
@@ -151,7 +151,7 @@
       mode_all_desc: "Hides all regular apps except self with no list needed. Detectable by full-range scans.",
       sec_uid_rules: "UID Anti-Detection & Isolation",
       opt_isolated_title: "Filter Isolated Callers (90000-99999 · Experimental)",
-      opt_isolated_desc: "Off by default; when enabled, inherits host app profile via system_server bridge (with host-self allowed) and falls back to global slot if unmapped.",
+      opt_isolated_desc: "Off by default; when enabled, inherits host app profile via system_server bridge (with host-self allowed) and fails safe to pass-through if unmapped.",
       opt_sandbox_title: "Filter SDK Sandbox Callers (20000-29999)",
       opt_sandbox_desc: "On by default: maps sandbox callers (UID - 10000) to their host app's exact profile and always allows the host itself.",
       opt_cross_user_title: "Hide Cross-User Targets (Work / Dual Apps · Opt-in)",
@@ -554,9 +554,13 @@
     };
     const modeLabel = k.active ? (modeNames[k.mode] || String(k.mode)) : "--";
     const profCount = k.profiles || counts.profiles || 0;
-    meta.textContent = profCount > 0
-      ? `${backendLabel} · ${modeLabel} · ${profCount} HMA Profiles`
-      : `${backendLabel} · ${modeLabel}`;
+    const isoMapped = Number(k.iso_mapped || 0);
+    const parts = [backendLabel, modeLabel];
+    if (profCount > 0) parts.push(`${profCount} HMA Profiles`);
+    if (isoMapped > 0 || k.filter_isolated) {
+      parts.push(lang === "zh" ? `隔离映射 ${isoMapped}` : `ISO ${isoMapped}`);
+    }
+    meta.textContent = parts.join(" · ");
 
     $("statHide").textContent = String(counts.hide ?? 0);
     $("statAllow").textContent = String(counts.allow ?? 0);
@@ -913,6 +917,7 @@
       }
     } else if (cApp >= 90000 && cApp <= 99999) {
       if (!config.filter_isolated) return { hidden: false, reason: `Isolated caller ${cApp} is not filtered (flag off)` };
+      return { hidden: false, reason: `Unmapped isolated caller ${cApp} fails safe to pass-through (mapped isolated callers inherit their host app's exact profile at runtime)` };
     } else {
       return { hidden: false, reason: `Privileged/system caller appId ${cApp} is never filtered` };
     }
@@ -1223,8 +1228,8 @@
         config.enabled = patch.enabled;
         config.mode = patch.mode;
         config.caller_mode = patch.caller_mode;
-        config.filter_isolated = patch.filter_isolated;
-        config.filter_sandbox = patch.filter_sandbox;
+        if (typeof patch.filter_isolated === "boolean") config.filter_isolated = patch.filter_isolated;
+        if (typeof patch.filter_sandbox === "boolean") config.filter_sandbox = patch.filter_sandbox;
         config.hide_cross_user = patch.hide_cross_user;
         config.require_seccomp = patch.require_seccomp;
         config.auto_allow_system = patch.auto_allow_system;

@@ -677,12 +677,14 @@ static int cmd_probe(const char *uid_str)
 	return 0;
 }
 
-static int normalize_iso_appid(uint32_t raw, uint32_t *out)
+static int parse_iso_uid(uint32_t raw, uint32_t *user_out, uint32_t *app_out)
 {
-	uint32_t app = raw % 100000U;
-	if (app < MIN_ISOLATED_PROCESS_UID || app > MAX_ISOLATED_PROCESS_UID)
+	uint32_t user = raw / 100000U;
+	uint32_t app = raw - user * 100000U;
+	if (user > 2000U || app < MIN_ISOLATED_PROCESS_UID || app > MAX_ISOLATED_PROCESS_UID)
 		return -1;
-	*out = app;
+	*user_out = user;
+	*app_out = app;
 	return 0;
 }
 
@@ -690,13 +692,13 @@ static int cmd_iso(int argc, char **argv)
 {
 	if (argc < 4)
 		return 2;
-	uint32_t iso_app = 0;
-	if (parse_u32(argv[3], &iso_app) != 0 || normalize_iso_appid(iso_app, &iso_app) != 0)
+	uint32_t raw_iso = 0, iso_user = 0, iso_app = 0;
+	if (parse_u32(argv[3], &raw_iso) != 0 || parse_iso_uid(raw_iso, &iso_user, &iso_app) != 0)
 		return 2;
 
 	if (c_strcmp(argv[2], "get") == 0) {
 		uint32_t host = 0;
-		if (!send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_ISO_QUERY, iso_app, &host))
+		if (!send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_ISO_QUERY, raw_iso, &host))
 			return 1;
 		out_i64(host);
 		out_str("\n");
@@ -704,14 +706,16 @@ static int cmd_iso(int argc, char **argv)
 	}
 	if (c_strcmp(argv[2], "clear") == 0) {
 		uint32_t arg = FGP_ISO_HOST_ARG_BASE + (iso_app - MIN_ISOLATED_PROCESS_UID);
-		return send_ctl(FGP_OP_SET_CALLER_MODE, arg, 0) ? 0 : 1;
+		uint32_t x3 = (iso_user << 16);
+		return send_ctl(FGP_OP_SET_CALLER_MODE, arg, x3) ? 0 : 1;
 	}
 	if (c_strcmp(argv[2], "set") == 0 && argc >= 5) {
 		uint32_t host_app = 0;
 		if (parse_u32(argv[4], &host_app) != 0 || normalize_appid(host_app, &host_app) != 0)
 			return 2;
 		uint32_t arg = FGP_ISO_HOST_ARG_BASE + (iso_app - MIN_ISOLATED_PROCESS_UID);
-		return send_ctl(FGP_OP_SET_CALLER_MODE, arg, host_app) ? 0 : 1;
+		uint32_t x3 = (iso_user << 16) | host_app;
+		return send_ctl(FGP_OP_SET_CALLER_MODE, arg, x3) ? 0 : 1;
 	}
 	return 2;
 }

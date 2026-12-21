@@ -121,16 +121,17 @@
 #define FGP_TX_BEGIN_CLONE       1U
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
 /*
- * Isolated host attribution via FGP_OP_SET_CALLER_MODE (lock-free, no TX):
+ * Isolated host attribution via FGP_OP_SET_CALLER_MODE (outside TX):
  *   arg = FGP_ISO_HOST_ARG_BASE + (iso_appid - 90000)  [0x8000..0xA70F]
- *   x3  = host_appid (10000..19999) or 0 to clear
+ *   x3  = ((u64)iso_user_id << 16) | host_appid (10000..19999 or 0 to clear)
  */
 #define FGP_ISO_HOST_ARG_BASE    0x8000U
+#define FGP_ISO_NON0_MAX         32U
 
 /* FGP_OP_GET_STATUS queries (pure read-only on active state + explicit x3 slot) */
 #define FGP_STAT_PACKED          0x0000U /* Packed status word in low 32 bits of x2 */
-#define FGP_STAT_ISO_COUNT       0x0001U /* Count of non-zero fgp_iso_host[] entries */
-#define FGP_STAT_ISO_QUERY       0x0002U /* Query host_appid for x3=iso_appid (90000..99999) */
+#define FGP_STAT_ISO_COUNT       0x0001U /* Count of mapped isolated entries */
+#define FGP_STAT_ISO_QUERY       0x0002U /* Query host_appid for x3=full iso_uid */
 #define FGP_STAT_HIDE_BASE       0x4000U /* + (appId - 10000) */
 #define FGP_STAT_ALLOW_BASE      0x8000U /* + (appId - 10000) */
 #define FGP_STAT_SCOPE_BASE      0xC000U /* + (appId - 10000) */
@@ -204,11 +205,62 @@ static u32 fgp_active_idx = 0U;
 static DEFINE_SPINLOCK(fgp_ctl_lock);
 
 /*
- * Lock-free runtime mapping from isolated appId (90000..99999) -> host appId
- * (10000..19999, or 0 = unmapped). Kept outside fgp_states[2] so WebUI/HMA
- * config reloads never wipe live isolated process ownership.
+ * Lock-free runtime mapping from isolated caller -> host appId (10000..19999
+ * or 0 = unmapped). Kept outside fgp_states[2] so WebUI/HMA config reloads
+ * never wipe live isolated process ownership.
+ *   - User 0: O(1) table indexed by (iso_appid - 90000) [20 KB].
+ *   - Non-zero users (work profile / dual apps): 32-entry atomic 64-bit table
+ *     packing ((u64)iso_uid << 16) | host_app so multi-user UIDs never collide.
  */
 static u16 fgp_iso_host[ISO_APPID_COUNT];
+static u64 fgp_iso_non0[FGP_ISO_NON0_MAX];
+static u32 fgp_iso_non0_next = 0U;
+
+static __always_inline u32 fgp_iso_table_get(u32 iso_user, u32 iso_app)
+{
+	if (likely(iso_user == 0U))
+		return (u32)READ_ONCE(fgp_iso_host[iso_app - MIN_ISOLATED_PROCESS_UID]);
+
+	u32 full_uid = iso_user * AID_USER_OFFSET + iso_app;
+	u32 i;
+
+	for (i = 0U; i < FGP_ISO_NON0_MAX; i++) {
+		u64 ent = READ_ONCE(fgp_iso_non0[i]);
+		if ((u32)(ent >> 16) == full_uid)
+			return (u32)(ent & 0xFFFFU);
+	}
+	return 0U;
+}
+
+static void fgp_iso_table_set(u32 iso_user, u32 iso_app, u32 host_app)
+{
+	if (likely(iso_user == 0U)) {
+		WRITE_ONCE(fgp_iso_host[iso_app - MIN_ISOLATED_PROCESS_UID], (u16)host_app);
+		return;
+	}
+
+	unsigned long irqflags;
+	u32 full_uid = iso_user * AID_USER_OFFSET + iso_app;
+	u64 packed = host_app ? (((u64)full_uid << 16) | (u64)host_app) : 0ULL;
+	u32 i, empty = FGP_ISO_NON0_MAX;
+
+	spin_lock_irqsave(&fgp_ctl_lock, irqflags);
+	for (i = 0U; i < FGP_ISO_NON0_MAX; i++) {
+		u64 ent = fgp_iso_non0[i];
+		if ((u32)(ent >> 16) == full_uid && (ent & 0xFFFFU) != 0U) {
+			WRITE_ONCE(fgp_iso_non0[i], packed);
+			spin_unlock_irqrestore(&fgp_ctl_lock, irqflags);
+			return;
+		}
+		if (ent == 0ULL && empty == FGP_ISO_NON0_MAX)
+			empty = i;
+	}
+	if (host_app != 0U) {
+		u32 slot = (empty < FGP_ISO_NON0_MAX) ? empty : (fgp_iso_non0_next++ % FGP_ISO_NON0_MAX);
+		WRITE_ONCE(fgp_iso_non0[slot], packed);
+	}
+	spin_unlock_irqrestore(&fgp_ctl_lock, irqflags);
+}
 
 static __always_inline u32 uid_to_appid(u32 uid)
 {
@@ -371,27 +423,31 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	u32 res = 0U;
 	bool ok = false;
 
-	/* Lock-free isolated host mapping write (x3 = host_appid or 0, outside TX) */
+	/* Isolated host mapping write: x3 = ((u64)iso_user << 16) | host_appid */
 	if (op == FGP_OP_SET_CALLER_MODE &&
 	    arg >= FGP_ISO_HOST_ARG_BASE &&
 	    arg < FGP_ISO_HOST_ARG_BASE + ISO_APPID_COUNT) {
-		u32 iso_idx = arg - FGP_ISO_HOST_ARG_BASE;
-		u32 host_app = (u32)uregs->regs[3];
+		u32 iso_app = MIN_ISOLATED_PROCESS_UID + (arg - FGP_ISO_HOST_ARG_BASE);
+		u64 x3 = uregs->regs[3];
+		u32 host_app = (u32)(x3 & 0xFFFFU);
+		u32 iso_user = (u32)(x3 >> 16);
 
-		if (host_app == 0U || is_regular_appid(host_app)) {
-			WRITE_ONCE(fgp_iso_host[iso_idx], (u16)host_app);
+		if (iso_user <= MAX_ANDROID_USER_ID && (host_app == 0U || is_regular_appid(host_app))) {
+			fgp_iso_table_set(iso_user, iso_app, host_app);
 			ok = true;
 		}
 		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
 		return INVALID_UID;
 	}
 
-	/* Lock-free isolated host query (x3 = iso_appid in 90000..99999) */
+	/* Lock-free isolated host query (x3 = full iso_uid) */
 	if (op == FGP_OP_GET_STATUS && arg == FGP_STAT_ISO_QUERY) {
-		u32 iso_app = (u32)uregs->regs[3];
+		u32 iso_uid = (u32)uregs->regs[3];
+		u32 iso_user = uid_to_userid(iso_uid);
+		u32 iso_app = iso_uid - iso_user * AID_USER_OFFSET;
 
-		if (is_isolated_appid(iso_app)) {
-			res = (u32)READ_ONCE(fgp_iso_host[iso_app - MIN_ISOLATED_PROCESS_UID]);
+		if (iso_user <= MAX_ANDROID_USER_ID && is_isolated_appid(iso_app)) {
+			res = fgp_iso_table_get(iso_user, iso_app);
 			ok = true;
 		}
 		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
@@ -429,6 +485,10 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 
 			for (i = 0U; i < ISO_APPID_COUNT; i++) {
 				if (READ_ONCE(fgp_iso_host[i]) != 0U)
+					cnt++;
+			}
+			for (i = 0U; i < FGP_ISO_NON0_MAX; i++) {
+				if ((READ_ONCE(fgp_iso_non0[i]) & 0xFFFFU) != 0U)
 					cnt++;
 			}
 			res = cnt;
@@ -598,29 +658,37 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
  * Caller-only lookup of isolated process host appId (10000..19999 or 0).
  * Never depends on target `who`, so it introduces no target timing channel.
  */
-static __always_inline u32 fgp_lookup_iso_host(u32 c_app)
+static __always_inline u32 fgp_lookup_iso_host(u32 c_uid, u32 c_app)
 {
-	u32 h = (u32)READ_ONCE(fgp_iso_host[c_app - MIN_ISOLATED_PROCESS_UID]);
-
-	if (h)
-		return h;
 #ifdef __KERNEL__
-	/* AppZygote workers (90000..98999) inherit host ownership from real_parent */
+	/*
+	 * For AppZygote range (90000..98999), check live real_parent FIRST so a
+	 * reused worker UID cannot be shadowed by a stale table entry. Handles
+	 * both isolated AppZygote UIDs and regular-UID parents in the same user.
+	 */
 	if (c_app < MIN_STANDALONE_ISOLATED_UID) {
+		u32 ph = 0U;
 		rcu_read_lock();
 		struct task_struct *parent = rcu_dereference(current->real_parent);
 
 		if (parent) {
 			u32 pval = __task_cred(parent)->uid.val;
-			u32 p_app = pval - uid_to_userid(pval) * AID_USER_OFFSET;
+			u32 p_uid = uid_to_userid(pval);
+			u32 p_app = pval - p_uid * AID_USER_OFFSET;
 
-			if (is_isolated_appid(p_app))
-				h = (u32)READ_ONCE(fgp_iso_host[p_app - MIN_ISOLATED_PROCESS_UID]);
+			if (p_uid == c_uid) {
+				if (is_regular_appid(p_app))
+					ph = p_app;
+				else if (is_isolated_appid(p_app))
+					ph = fgp_iso_table_get(p_uid, p_app);
+			}
 		}
 		rcu_read_unlock();
+		if (ph)
+			return ph;
 	}
 #endif
-	return h;
+	return fgp_iso_table_get(c_uid, c_app);
 }
 
 /*
@@ -662,11 +730,15 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 
 	u32 iso_host = 0U;
 	if (unlikely(c_iso_en))
-		iso_host = fgp_lookup_iso_host(c_app);
+		iso_host = fgp_lookup_iso_host(c_uid, c_app);
 	u32 iso_has_host = (u32)is_regular_appid(iso_host);
 
+	/*
+	 * Fail-safe: unmapped isolated callers pass through rather than falling
+	 * back to global slot 0, avoiding unscoped differentials and host-self
+	 * canaries whenever the system_server bridge is absent or disabled.
+	 */
 	u32 c_mapped = c_reg | c_sbx_en | (c_iso_en & iso_has_host);
-	u32 c_iso_unmapped = c_iso_en & (iso_has_host ^ 1U);
 
 	/*
 	 * Resolve caller's host appId:
@@ -692,7 +764,7 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	u8 eff = st->caller_eff[c_idx];
 
 	u32 c_mapped_active = c_mapped & (u32)(eff != FGP_CALLER_EFF_PASS);
-	u32 caller_active = c_mapped_active | c_iso_unmapped;
+	u32 caller_active = c_mapped_active;
 
 	/* Uniform slot selection: 0 = global, 1..32 = bound per-caller profile */
 	u32 slot = (u32)eff & (0U - (c_mapped_active & (u32)(eff <= FGP_MAX_PROFILES)));

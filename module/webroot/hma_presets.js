@@ -594,8 +594,7 @@
         enabled: true,
         mode: "blacklist",
         caller_mode: "scoped", // Apps outside HMA-OSS scope remain untouched!
-        filter_isolated: false, // Default OFF: isolated UIDs cannot map to host profiles reliably
-        filter_sandbox: false,  // Default OFF: avoid sandbox->host canary discrepancies
+        filter_sandbox: true,  // Deterministic host = c_app - 10000 with host-self allowed
         hide_cross_user: false, // Default OFF: avoid cross-user canary discrepancies
         require_seccomp: true,
         auto_allow_system: false,

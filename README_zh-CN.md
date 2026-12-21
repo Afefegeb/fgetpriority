@@ -13,7 +13,7 @@
   - 内核内置 32 个去重策略槽位（`O(1)` 无锁查表），不同调用者可独立使用各自的黑/白名单规则。
 - **一致性与安全默认项**：
   - **SDK 沙盒精准归属（`20000..29999`，默认开启）**：内核按 AOSP 固定偏移（`host_app = appId - 10000`）直接继承宿主应用对应的策略槽与免过滤状态，并始终放行对宿主自身的查询，避免主进程与沙盒反差。
-  - **隔离进程宿主归属（`90000..99999`，实验性 · 默认关闭）**：内核维护无锁宿主映射表（并支持 `app_zygote` 父进程继承），配合仅运行于 `system_server` 的极简 Zygisk 桥接（`zygisk/arm64-v8a.so`）在 fork 前旁听 Zygote 启动参数实现零竞态登记——普通 App 内无 Hook / 无 Seccomp 且立即 `DLCLOSE` 卸载，即使在 Zygisk「遵循排除列表（强制不注入）」模式下也可用；如需停用桥接可创建 `/data/adb/fgetpriority/disable_zygisk`。
+  - **隔离进程宿主归属（`90000..99999`，实验性 · 默认关闭）**：内核维护支持多用户隔离的无锁宿主映射表（优先实时 `app_zygote` 父进程继承，未映射时安全直通不误杀），配合仅运行于 `system_server` 的极简 Zygisk 桥接（`zygisk/arm64-v8a.so`）在 fork 前旁听 Zygote 启动参数实现零竞态登记——普通 App 内无 Hook / 无 Seccomp 且立即 `DLCLOSE` 卸载，即使在 Zygisk「遵循排除列表（强制不注入）」模式下也可用；如需停用桥接可创建 `/data/adb/fgetpriority/disable_zygisk`。
   - 跨用户过滤（`userId !=`）默认关闭，按需在 WebUI 开启；非应用目标 UID 保持正常可见。
   - 双缓冲影子状态 + 原子事务提交（`TX_BEGIN` / `TX_COMMIT`），重载或保存配置期间不会产生临时全隐藏或半更新状态。
 - **低开销内核 Hook**：
