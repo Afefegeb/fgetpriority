@@ -12,7 +12,9 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
   - **Hide All Mode**: legacy full `[10000, 19999]` hiding for non-self targets.
   - Supports up to 32 deduplicated per-caller policy slots (`O(1)` lock-free lookup) so different callers can use independent blacklist or whitelist rules.
 - **Consistency & Safe Defaults**:
-  - Isolated (`90000..99999`), SDK sandbox (`20000..29999`), and cross-user (`userId !=`) filtering are opt-in (off by default), while non-app targets stay visible.
+  - **SDK Sandbox Exact Host Attribution (`20000..29999`, enabled by default)**: maps SDK sandbox callers directly to their host app (`host_app = appId - 10000`), inheriting the host's exact profile slot / exemption while always allowing queries to the host itself.
+  - **Isolated Process Host Attribution (`90000..99999`, experimental · off by default)**: combines a lock-free kernel host table (with `app_zygote` parent inheritance) and a minimal `system_server`-only Zygisk bridge (`zygisk/arm64-v8a.so`) that passively inspects Zygote launch arguments before fork—zero hooks/Seccomp in target apps (immediate `DLCLOSE` on regular apps) and compatible even with strict Zygisk `Enforce DenyList`. Create `/data/adb/fgetpriority/disable_zygisk` to disable the bridge if unused.
+  - Cross-user (`userId !=`) filtering remains opt-in (off by default), and non-app targets stay visible.
   - Double-buffered shadow state with atomic `TX_BEGIN` / `TX_COMMIT` publishing avoids intermediate states during configuration updates.
 - **Low-Overhead Kernel Hooks**:
   - **Raw Branch Patching (Primary)**: replaces `bl find_user` inside the four priority syscalls with a zero-exception hook, unwraps Clang CFI/BTI `.cfi_jt` jump-table stubs, supports LTO-outlined wrappers, and performs cache-line-aligned constant-access lookup before delegating to `find_user()`.

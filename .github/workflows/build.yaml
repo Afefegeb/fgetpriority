@@ -120,7 +120,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           archive: false
-          name: "zygisk_arm64-v8a.so"
+          name: "arm64-v8a.so"
           path: arm64-v8a.so
           if-no-files-found: error
 
@@ -153,7 +153,7 @@ jobs:
       - name: Download zygisk bridge
         uses: actions/download-artifact@v8
         with:
-          name: "zygisk_arm64-v8a.so"
+          name: "arm64-v8a.so"
           path: module/zygisk
 
       - name: Create module ZIP
