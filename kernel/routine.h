@@ -402,13 +402,17 @@ static inline void fgp_slot_zero_allow(struct fgp_profile *p)
 static void fgp_rebuild_caller_eff(struct fgp_state *st)
 {
 	u32 i;
+	u32 active_mask = 0U;
 	bool scoped = (st->caller_mode == FGP_CALLER_SCOPED);
 
 	for (i = 0; i < APPID_COUNT; i++) {
+		u8 prof = st->caller_profile[i];
+		if (prof > 0U && prof <= FGP_MAX_PROFILES)
+			active_mask |= (1U << (prof - 1U));
+
 		if (test_bit(i, st->caller_exempt_appids)) {
 			st->caller_eff[i] = FGP_CALLER_EFF_PASS;
 		} else {
-			u8 prof = st->caller_profile[i];
 			if (prof > 0U && prof <= FGP_MAX_PROFILES)
 				st->caller_eff[i] = prof;
 			else if (scoped && !test_bit(i, st->caller_scope_appids))
@@ -417,6 +421,7 @@ static void fgp_rebuild_caller_eff(struct fgp_state *st)
 				st->caller_eff[i] = 0U;
 		}
 	}
+	st->profile_active_mask = active_mask;
 }
 
 static void fgp_init_state_defaults(struct fgp_state *st)

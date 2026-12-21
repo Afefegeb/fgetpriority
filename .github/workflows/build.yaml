@@ -188,6 +188,26 @@ jobs:
           path: module/fgetpriority_${{ steps.zip.outputs.RELEASE_TAG }}.zip
           if-no-files-found: error
 
+      - name: Generate release notes
+        if: steps.zip.outputs.SHOULD_RELEASE == 'true'
+        run: |
+            RELEASE_TAG="${{ steps.zip.outputs.RELEASE_TAG }}"
+            PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$RELEASE_TAG" | head -n1 || true)
+            {
+              echo "## What's Changed"
+              echo ""
+              if [ -n "$PREV_TAG" ]; then
+                git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s (\`%h\`)"
+                echo ""
+                echo ""
+                echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${RELEASE_TAG}"
+              else
+                git log -n 20 --no-merges --pretty=format:"- %s (\`%h\`)"
+                echo ""
+              fi
+            } > RELEASE_NOTES.md
+            cat RELEASE_NOTES.md
+
       - name: Upload to GitHub releases
         if: steps.zip.outputs.SHOULD_RELEASE == 'true'
         uses: softprops/action-gh-release@v3
@@ -195,7 +215,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           name: ${{ steps.zip.outputs.RELEASE_TAG }}
           tag_name: ${{ steps.zip.outputs.RELEASE_TAG }}
-          body: "${{ github.event.head_commit.message }}"
+          body_path: RELEASE_NOTES.md
           files: |
             module/fgetpriority_${{ steps.zip.outputs.RELEASE_TAG }}.zip
 
@@ -211,7 +231,7 @@ jobs:
             }
             EOF
             if ! git diff --quiet update.json; then
-              rm -rf module/ko module/bin module/zygisk module/fgetpriority_*.zip
+              rm -rf module/ko module/bin module/zygisk module/fgetpriority_*.zip RELEASE_NOTES.md
               git config user.name "github-actions[bot]"
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
               git add update.json

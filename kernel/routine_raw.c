@@ -256,7 +256,9 @@ static int fgp_patch_syscall_group(const struct fgp_syscall_group *grp,
 								  cands, ARRAY_SIZE(cands));
 			unsigned int j;
 			for (j = 0; j < n; j++) {
-				size_t osz = get_ksym_size(cands[j], estimate_sz);
+				size_t osz = get_ksym_size(cands[j], 0);
+				if (!osz)
+					continue;
 				ret = fgp_try_patch_target(cands[j], osz, sym_primary, sym_alt, hook_addr);
 				if (!ret)
 					return 0;

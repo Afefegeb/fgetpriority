@@ -4,6 +4,8 @@ MODDIR=${0%/*}
 KO="$MODDIR/ko/fgetpriority.ko"
 SYNC="$MODDIR/scripts/sync.sh"
 
+MARKER="/dev/.fgp_pfd_loaded"
+CUR_VC=$(grep '^versionCode=' "$MODDIR/module.prop" 2>/dev/null)
 FORCE_RELOAD=0
 if [ "$1" = "--no-bg" ] || [ "$1" = "--reload" ]; then
 	FORCE_RELOAD=1
@@ -11,18 +13,21 @@ fi
 
 NEED_LOAD=1
 if lsmod 2>/dev/null | grep -qw fgetpriority; then
-	if [ "$FORCE_RELOAD" = "1" ]; then
-		rmmod fgetpriority 2>/dev/null
-	else
-		# Already loaded early in post-fs-data.sh: keep live iso_host table intact
+	if [ "$FORCE_RELOAD" = "0" ] && [ -f "$MARKER" ] && [ "$(cat "$MARKER" 2>/dev/null)" = "$CUR_VC" ]; then
+		# Freshly loaded by post-fs-data.sh for this exact module version: keep live iso_host table
+		rm -f "$MARKER" 2>/dev/null
 		NEED_LOAD=0
+	else
+		# Hot-install upgrade (temp root) or explicit WebUI reload: swap in the new .ko
+		rm -f "$MARKER" 2>/dev/null
+		rmmod fgetpriority 2>/dev/null
 	fi
 fi
 
 if [ "$NEED_LOAD" = "1" ]; then
 	kptr_set=$(cat /proc/sys/kernel/kptr_restrict 2>/dev/null)
 	echo 1 > /proc/sys/kernel/kptr_restrict 2>/dev/null
-	addr=$(grep " kallsyms_lookup_name$" /proc/kallsyms 2>/dev/null | awk '{print "0x"$1}')
+	addr=$(grep -m1 " [tT] kallsyms_lookup_name$" /proc/kallsyms 2>/dev/null | awk '{print "0x"$1}')
 	[ -n "$kptr_set" ] && echo "$kptr_set" > /proc/sys/kernel/kptr_restrict 2>/dev/null
 
 	if [ -n "$addr" ] && [ "$addr" != "0x" ]; then

@@ -1,3 +1,18 @@
+## v0.1.5 (versionCode 10)
+
+- **SDK Sandbox (`20000..29999`) exact host attribution (enabled by default)**: maps sandbox callers directly to their host app (`host_app = appId - 10000`), inheriting the exact HMA profile slot / exemption and always allowing host self-queries
+- **Experimental `isolatedProcess` (`90000..99999`) host attribution (opt-in · default off)**:
+  - Multi-user-safe lock-free kernel host table (`fgp_iso_host[]` + 128-slot non-zero user table) with live `app_zygote` parent inheritance and fail-safe pass-through for unmapped callers
+  - Minimal `system_server`-only Zygisk bridge (`zygisk/arm64-v8a.so`, zero `PT_TLS`, immediate `DLCLOSE` in regular apps, works even under strict Zygisk `Enforce DenyList`) parsing `--package-name=` / `--app-data-dir=` with partial-write rollback, errno preservation, lock-free fast path, and automatic replay on `.ko` hot-reload
+  - Early `post-fs-data.sh` loading with one-shot version handoff marker so temporary-root hot-installs still reload the new `.ko` cleanly
+- **Kernel & compatibility hardening**:
+  - O(1) `iso_mapped` counter, recompute `profile_active_mask` on `TX_COMMIT`, syscall-context `spin_lock` without disabling local IRQs
+  - Probe all external `b`/`bl` targets inside ThinLTO + PAC/SCS syscall wrappers, keep `kprobe` fallback working when `aarch64_insn_*` is absent, and add `force_kprobe=1` module param escape hatch
+- **WebUI & HMA-OSS fixes**:
+  - Context-aware HMA badges (`HMA 隐藏` / `HMA 放行` / `HMA 受控`) so controlled callers no longer appear as hidden targets in "Apps to Hide"
+  - Preserve `filter_isolated` and keep `filter_sandbox=true` on HMA import; display `iso_mapped` in kernel status bar; merge `/data/system/packages.list` in `sync.sh` for multi-user / Private Space app visibility
+- **CI**: switch to explicit release triggers (`v*` tags or `workflow_dispatch` `publish_release`) with automatic per-release commit changelog generation
+
 ## v0.1.4 (versionCode 9)
 
 - Automatically overlay global hidden apps/UIDs (`hide_pkg` / `hide_uid`) onto all HMA-OSS per-caller policy slots (slots 1..32), making it easy to supplement apps hidden by OS privacy space / built-in app hiding

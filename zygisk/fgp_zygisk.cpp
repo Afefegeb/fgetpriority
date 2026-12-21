@@ -311,11 +311,20 @@ static bool g_in_hook_key_ready = false;
 static int (*g_orig_connect)(int, const struct sockaddr *, socklen_t) = nullptr;
 static int (*g_orig_close)(int) = nullptr;
 static int (*g_orig_javacore_close)(int) = nullptr;
+static int (*g_orig_runtime_fdsan_close)(int, uint64_t) = nullptr;
+static int (*g_orig_javacore_fdsan_close)(int, uint64_t) = nullptr;
 static ssize_t (*g_orig_sendmsg)(int, const struct msghdr *, int) = nullptr;
 static ssize_t (*g_orig_send)(int, const void *, size_t, int) = nullptr;
 static ssize_t (*g_orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = nullptr;
 static ssize_t (*g_orig_write)(int, const void *, size_t) = nullptr;
 static ssize_t (*g_orig_writev)(int, const struct iovec *, int) = nullptr;
+
+static inline bool fast_ignore_fd(int fd) {
+    return fd < 0 ||
+           __atomic_load_n(&g_comp_fd, __ATOMIC_ACQUIRE) < 0 ||
+           (fd < kFdCacheSize &&
+            __atomic_load_n(&g_fd_class[fd], __ATOMIC_ACQUIRE) == kFdIgnore);
+}
 
 struct ReentryGuard {
     bool entered = false;
@@ -547,19 +556,23 @@ struct WriteSession {
 
 static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
     int rc = g_orig_connect(fd, addr, addrlen);
-    ReentryGuard guard;
-    if (guard.entered && fd >= 0 && addr && addr->sa_family == AF_UNIX &&
+    int saved_errno = errno;
+    if ((rc == 0 || saved_errno == EINPROGRESS) && fd >= 0 && addr && addr->sa_family == AF_UNIX &&
         addrlen > offsetof(struct sockaddr_un, sun_path)) {
-        const auto *sun = reinterpret_cast<const struct sockaddr_un *>(addr);
-        size_t plen = static_cast<size_t>(addrlen - offsetof(struct sockaddr_un, sun_path));
-        bool is_z = is_zygote_sock_name(sun->sun_path, plen);
-        pthread_mutex_lock(&g_fd_mu);
-        drop_fd_locked(fd);
-        if (fd < kFdCacheSize)
-            __atomic_store_n(&g_fd_class[fd], is_z ? kFdZygote : kFdIgnore, __ATOMIC_RELEASE);
-        if (is_z) (void)find_or_alloc_slot_locked(fd);
-        pthread_mutex_unlock(&g_fd_mu);
+        ReentryGuard guard;
+        if (guard.entered) {
+            const auto *sun = reinterpret_cast<const struct sockaddr_un *>(addr);
+            size_t plen = static_cast<size_t>(addrlen - offsetof(struct sockaddr_un, sun_path));
+            bool is_z = is_zygote_sock_name(sun->sun_path, plen);
+            pthread_mutex_lock(&g_fd_mu);
+            drop_fd_locked(fd);
+            if (fd < kFdCacheSize)
+                __atomic_store_n(&g_fd_class[fd], is_z ? kFdZygote : kFdIgnore, __ATOMIC_RELEASE);
+            if (is_z) (void)find_or_alloc_slot_locked(fd);
+            pthread_mutex_unlock(&g_fd_mu);
+        }
     }
+    errno = saved_errno;
     return rc;
 }
 
@@ -590,60 +603,121 @@ static int hook_javacore_close(int fd) {
     return g_orig_javacore_close(fd);
 }
 
+static int hook_runtime_fdsan_close(int fd, uint64_t tag) {
+    {
+        ReentryGuard guard;
+        if (guard.entered) on_fd_closing(fd);
+    }
+    return g_orig_runtime_fdsan_close(fd, tag);
+}
+
+static int hook_javacore_fdsan_close(int fd, uint64_t tag) {
+    {
+        ReentryGuard guard;
+        if (guard.entered) on_fd_closing(fd);
+    }
+    return g_orig_javacore_fdsan_close(fd, tag);
+}
+
 static ssize_t hook_sendmsg(int fd, const struct msghdr *msg, int flags) {
-    ReentryGuard guard;
-    WriteSession sess;
-    if (guard.entered && msg && msg->msg_iov && msg->msg_iovlen > 0) {
-        sess.begin(fd, msg->msg_iov, static_cast<size_t>(msg->msg_iovlen));
+    if (fast_ignore_fd(fd) || !msg || !msg->msg_iov || msg->msg_iovlen <= 0) {
+        return g_orig_sendmsg(fd, msg, flags);
     }
-    ssize_t rc = g_orig_sendmsg(fd, msg, flags);
-    if (guard.entered && msg && msg->msg_iov && msg->msg_iovlen > 0) {
-        sess.finish(fd, msg->msg_iov, static_cast<size_t>(msg->msg_iovlen), rc);
+    ssize_t rc = -1;
+    int saved_errno = 0;
+    {
+        ReentryGuard guard;
+        WriteSession sess;
+        if (guard.entered) {
+            sess.begin(fd, msg->msg_iov, static_cast<size_t>(msg->msg_iovlen));
+        }
+        rc = g_orig_sendmsg(fd, msg, flags);
+        saved_errno = errno;
+        if (guard.entered) {
+            sess.finish(fd, msg->msg_iov, static_cast<size_t>(msg->msg_iovlen), rc);
+        }
     }
+    errno = saved_errno;
     return rc;
 }
 
 static ssize_t hook_send(int fd, const void *buf, size_t len, int flags) {
-    ReentryGuard guard;
-    struct iovec iov{const_cast<void *>(buf), len};
-    WriteSession sess;
-    if (guard.entered) sess.begin(fd, &iov, 1);
-    ssize_t rc = g_orig_send(fd, buf, len, flags);
-    if (guard.entered) sess.finish(fd, &iov, 1, rc);
+    if (fast_ignore_fd(fd) || !buf || len == 0) {
+        return g_orig_send(fd, buf, len, flags);
+    }
+    ssize_t rc = -1;
+    int saved_errno = 0;
+    {
+        ReentryGuard guard;
+        struct iovec iov{const_cast<void *>(buf), len};
+        WriteSession sess;
+        if (guard.entered) sess.begin(fd, &iov, 1);
+        rc = g_orig_send(fd, buf, len, flags);
+        saved_errno = errno;
+        if (guard.entered) sess.finish(fd, &iov, 1, rc);
+    }
+    errno = saved_errno;
     return rc;
 }
 
 static ssize_t hook_sendto(int fd, const void *buf, size_t len, int flags,
                            const struct sockaddr *dest, socklen_t addrlen) {
-    ReentryGuard guard;
-    struct iovec iov{const_cast<void *>(buf), len};
-    WriteSession sess;
-    if (guard.entered) sess.begin(fd, &iov, 1);
-    ssize_t rc = g_orig_sendto(fd, buf, len, flags, dest, addrlen);
-    if (guard.entered) sess.finish(fd, &iov, 1, rc);
+    if (fast_ignore_fd(fd) || !buf || len == 0) {
+        return g_orig_sendto(fd, buf, len, flags, dest, addrlen);
+    }
+    ssize_t rc = -1;
+    int saved_errno = 0;
+    {
+        ReentryGuard guard;
+        struct iovec iov{const_cast<void *>(buf), len};
+        WriteSession sess;
+        if (guard.entered) sess.begin(fd, &iov, 1);
+        rc = g_orig_sendto(fd, buf, len, flags, dest, addrlen);
+        saved_errno = errno;
+        if (guard.entered) sess.finish(fd, &iov, 1, rc);
+    }
+    errno = saved_errno;
     return rc;
 }
 
 static ssize_t hook_write(int fd, const void *buf, size_t len) {
-    ReentryGuard guard;
-    struct iovec iov{const_cast<void *>(buf), len};
-    WriteSession sess;
-    if (guard.entered) sess.begin(fd, &iov, 1);
-    ssize_t rc = g_orig_write(fd, buf, len);
-    if (guard.entered) sess.finish(fd, &iov, 1, rc);
+    if (fast_ignore_fd(fd) || !buf || len == 0) {
+        return g_orig_write(fd, buf, len);
+    }
+    ssize_t rc = -1;
+    int saved_errno = 0;
+    {
+        ReentryGuard guard;
+        struct iovec iov{const_cast<void *>(buf), len};
+        WriteSession sess;
+        if (guard.entered) sess.begin(fd, &iov, 1);
+        rc = g_orig_write(fd, buf, len);
+        saved_errno = errno;
+        if (guard.entered) sess.finish(fd, &iov, 1, rc);
+    }
+    errno = saved_errno;
     return rc;
 }
 
 static ssize_t hook_writev(int fd, const struct iovec *iov, int iovcnt) {
-    ReentryGuard guard;
-    WriteSession sess;
-    if (guard.entered && iov && iovcnt > 0) {
-        sess.begin(fd, iov, static_cast<size_t>(iovcnt));
+    if (fast_ignore_fd(fd) || !iov || iovcnt <= 0) {
+        return g_orig_writev(fd, iov, iovcnt);
     }
-    ssize_t rc = g_orig_writev(fd, iov, iovcnt);
-    if (guard.entered && iov && iovcnt > 0) {
-        sess.finish(fd, iov, static_cast<size_t>(iovcnt), rc);
+    ssize_t rc = -1;
+    int saved_errno = 0;
+    {
+        ReentryGuard guard;
+        WriteSession sess;
+        if (guard.entered) {
+            sess.begin(fd, iov, static_cast<size_t>(iovcnt));
+        }
+        rc = g_orig_writev(fd, iov, iovcnt);
+        saved_errno = errno;
+        if (guard.entered) {
+            sess.finish(fd, iov, static_cast<size_t>(iovcnt), rc);
+        }
     }
+    errno = saved_errno;
     return rc;
 }
 
@@ -723,6 +797,9 @@ public:
                               reinterpret_cast<void **>(&g_orig_connect));
         api_->pltHookRegister(dev, ino, "close", reinterpret_cast<void *>(hook_close),
                               reinterpret_cast<void **>(&g_orig_close));
+        api_->pltHookRegister(dev, ino, "android_fdsan_close_with_tag",
+                              reinterpret_cast<void *>(hook_runtime_fdsan_close),
+                              reinterpret_cast<void **>(&g_orig_runtime_fdsan_close));
         api_->pltHookRegister(dev, ino, "sendmsg", reinterpret_cast<void *>(hook_sendmsg),
                               reinterpret_cast<void **>(&g_orig_sendmsg));
         api_->pltHookRegister(dev, ino, "send", reinterpret_cast<void *>(hook_send),
@@ -734,12 +811,15 @@ public:
         api_->pltHookRegister(dev, ino, "writev", reinterpret_cast<void *>(hook_writev),
                               reinterpret_cast<void **>(&g_orig_writev));
 
-        /* Also hook close in libjavacore.so so Java LocalSocketImpl.close() drops cached fds */
+        /* Also hook close / android_fdsan_close_with_tag in libjavacore.so for Os.close() */
         dev_t jdev = 0;
         ino_t jino = 0;
         if (find_lib_dev_ino("/libjavacore.so", &jdev, &jino) && (jdev != dev || jino != ino)) {
             api_->pltHookRegister(jdev, jino, "close", reinterpret_cast<void *>(hook_javacore_close),
                                   reinterpret_cast<void **>(&g_orig_javacore_close));
+            api_->pltHookRegister(jdev, jino, "android_fdsan_close_with_tag",
+                                  reinterpret_cast<void *>(hook_javacore_fdsan_close),
+                                  reinterpret_cast<void **>(&g_orig_javacore_fdsan_close));
         }
 
         if (!api_->pltHookCommit() || (!g_orig_sendmsg && !g_orig_write && !g_orig_writev && !g_orig_send)) {
@@ -835,7 +915,9 @@ static uint32_t resolve_host_appid(const IsoReport &rep) {
     /* 2. Unforgeable AMS --package-name= (Android 11+, immune to android:process spoofing) */
     if (rep.package_name[0] != '\0') {
         uint32_t app = lookup_pkg_appid(rep.package_name);
-        if (is_regular_appid(app)) return app;
+        /* If AMS provided an authoritative package name that isn't a regular app (e.g. system
+           UID < 10000), return 0 directly instead of falling back to spoofable nice_name. */
+        return is_regular_appid(app) ? app : 0;
     }
 
     /* 3. Basename of app_data_dir (if stat failed before CE unlock) */
@@ -912,6 +994,13 @@ static void record_replay_entry(uint32_t iso_uid, uint32_t host_app) {
     g_replay[slot].host_app = host_app;
 }
 
+static bool has_replay_entries() {
+    for (size_t i = 0; i < kReplayCacheMax; i++) {
+        if (g_replay[i].host_app != 0) return true;
+    }
+    return false;
+}
+
 static void replay_cached_entries_if_needed() {
     uint32_t kcnt = 0;
     if (!query_kernel_iso_count(&kcnt) || kcnt > 0) return;
@@ -943,9 +1032,15 @@ static void fgp_companion_handler(int fd) {
     /* Serve system_server IsoReport messages until system_server exits (EOF) */
     for (;;) {
         pollfd pfd{fd, POLLIN, 0};
-        int r = poll(&pfd, 1, -1);
+        /* When active mappings are cached, poll every 5s so hot-reloading fgetpriority.ko
+           restores live isolated mappings promptly without waiting for a new launch. */
+        int r = poll(&pfd, 1, has_replay_entries() ? 5000 : -1);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+        if (r == 0) {
+            replay_cached_entries_if_needed();
+            continue;
+        }
+        if (r < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
 
         IsoReport rep{};
         if (read_all_timeout(fd, &rep, sizeof(rep), 500) != IoResult::kOk) break;
