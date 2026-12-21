@@ -8,9 +8,16 @@ on:
       - 'kernel/**'
       - 'tools/**'
       - '.github/workflows/build.yaml'
+    tags:
+      - 'v*'
 
-  # Allows you to run this workflow manually from the Actions tab
+  # Allows you to run this workflow manually from the Actions tab (release is opt-in)
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish GitHub Release for current module.prop version'
+        type: boolean
+        default: false
 
   pull_request:
 
@@ -120,14 +127,10 @@ jobs:
             echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
             echo "VERSION_CODE=$VERSION_CODE" >> $GITHUB_OUTPUT
             echo "RELEASE_TAG=$RELEASE_TAG" >> $GITHUB_OUTPUT
-            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.publish_release }}" = "true" ]; then
               echo "SHOULD_RELEASE=true" >> $GITHUB_OUTPUT
-            elif [ "${{ github.event_name }}" = "push" ]; then
-              if git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -qx 'module/module.prop'; then
-                echo "SHOULD_RELEASE=true" >> $GITHUB_OUTPUT
-              else
-                echo "SHOULD_RELEASE=false" >> $GITHUB_OUTPUT
-              fi
+            elif [ "${{ github.event_name }}" = "push" ] && [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
+              echo "SHOULD_RELEASE=true" >> $GITHUB_OUTPUT
             else
               echo "SHOULD_RELEASE=false" >> $GITHUB_OUTPUT
             fi

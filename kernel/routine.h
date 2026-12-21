@@ -568,26 +568,38 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	u32 w_uid = uid_to_userid(wval);
 	u32 w_app = wval - w_uid * AID_USER_OFFSET;
 
+	u32 c_reg = (u32)is_regular_appid(c_app);
+	u32 c_sbx = (u32)is_sandbox_appid(c_app);
+	u32 c_sbx_en = c_sbx & (u32)!!(flags & FGP_FLAG_FILTER_SANDBOX);
+	u32 c_mapped = c_reg | c_sbx_en;
+
+	/*
+	 * SDK Sandbox (20000..29999) has a fixed AOSP 1:1 offset to its host app
+	 * (host_app = c_app - 10000). Map it into the exact same caller_eff[]
+	 * entry and profile slot as its host, and treat querying the host app in
+	 * the same user as self so a sandbox can never detect a host canary.
+	 */
+	u32 host_app = c_app - ((MIN_SDK_SANDBOX_UID - MIN_APP_PROCESS_UID) & (0U - c_sbx));
+	u32 is_self = (u32)(c_uid == w_uid) & (u32)(host_app == w_app);
+
 	u32 w_reg = (u32)is_regular_appid(w_app);
 	u32 valid = (u32)uid_valid(cuid) & (u32)uid_valid(who) &
 		    (u32)(c_uid <= MAX_ANDROID_USER_ID) &
 		    (u32)(w_uid <= MAX_ANDROID_USER_ID) &
-		    (u32)(cval != wval) & w_reg;
+		    (is_self ^ 1U) & w_reg;
 	/* Prevent compiler from short-circuiting lookups into b.hi when valid == 0 */
 	asm volatile("" : "+r"(valid));
 
 	/* Single-byte caller lookup (arithmetic mask avoids any branch/OOB) */
-	u32 c_reg = (u32)is_regular_appid(c_app);
-	u32 c_idx = (c_app - MIN_APP_PROCESS_UID) & (0U - c_reg);
+	u32 c_idx = (host_app - MIN_APP_PROCESS_UID) & (0U - c_mapped);
 	u8 eff = st->caller_eff[c_idx];
 
-	u32 c_reg_active = c_reg & (u32)(eff != FGP_CALLER_EFF_PASS);
+	u32 c_mapped_active = c_mapped & (u32)(eff != FGP_CALLER_EFF_PASS);
 	u32 c_iso_active = (u32)is_isolated_appid(c_app) & (u32)!!(flags & FGP_FLAG_FILTER_ISOLATED);
-	u32 c_sbx_active = (u32)is_sandbox_appid(c_app) & (u32)!!(flags & FGP_FLAG_FILTER_SANDBOX);
-	u32 caller_active = c_reg_active | c_iso_active | c_sbx_active;
+	u32 caller_active = c_mapped_active | c_iso_active;
 
 	/* Uniform slot selection: 0 = global, 1..32 = bound per-caller profile */
-	u32 slot = (u32)eff & (0U - (c_reg_active & (u32)(eff <= FGP_MAX_PROFILES)));
+	u32 slot = (u32)eff & (0U - (c_mapped_active & (u32)(eff <= FGP_MAX_PROFILES)));
 	const struct fgp_profile *p = &st->slots[slot];
 
 	/* Single cache-line target lookup for both hidden and allow bits */
@@ -601,7 +613,7 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 
 	u32 cross_hide = (u32)!!(flags & FGP_FLAG_HIDE_CROSS_USER) &
 			 (u32)(c_uid != w_uid) &
-			 (u32)(c_app != w_app);
+			 (u32)(host_app != w_app);
 
 	u32 hide_by_mode = (u32)(mode == FGP_MODE_ALL) |
 			   ((u32)(mode == FGP_MODE_ALLOWLIST) & (in_allow ^ 1U));

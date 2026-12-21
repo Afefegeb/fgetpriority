@@ -41,7 +41,7 @@
       opt_isolated_title: "过滤隔离进程调用者 (90000–99999 · 可选)",
       opt_isolated_desc: "默认关闭以防 isolatedProcess 反查宿主应用金丝雀；仅在隐藏优先于隐蔽性时按需开启",
       opt_sandbox_title: "过滤 SDK 沙盒调用者 (20000–29999 · 可选)",
-      opt_sandbox_desc: "默认关闭以避免 SDK 沙盒与宿主策略不一致，按需开启",
+      opt_sandbox_desc: "按宿主 AppID (UID - 10000) 精准继承宿主策略槽并始终放行宿主自身，按需开启",
       opt_cross_user_title: "隐藏跨用户进程 (多用户 / 双开 / 工作资料 · 可选)",
       opt_cross_user_desc: "默认关闭；开启后隐藏跨 userId 目标（仍尊重白名单放行与同包名孪生进程）",
       opt_seccomp_title: "仅过滤启用 Seccomp 的进程",
@@ -153,7 +153,7 @@
       opt_isolated_title: "Filter Isolated Callers (90000-99999 · Opt-in)",
       opt_isolated_desc: "Off by default to prevent isolatedProcess->host canary detection; enable only if hiding outweighs stealth.",
       opt_sandbox_title: "Filter SDK Sandbox Callers (20000-29999 · Opt-in)",
-      opt_sandbox_desc: "Off by default to avoid sandbox vs host profile discrepancies.",
+      opt_sandbox_desc: "Maps sandbox callers (UID - 10000) to their host app's exact profile and always allows the host itself.",
       opt_cross_user_title: "Hide Cross-User Targets (Work / Dual Apps · Opt-in)",
       opt_cross_user_desc: "Off by default; when enabled, hides cross-user targets while still respecting allowlists and same-appId twins.",
       opt_seccomp_title: "Require Seccomp on Callers",
@@ -754,6 +754,21 @@
       return;
     }
 
+    const hmaHiddenSlots = new Map();
+    const hmaAllowSlots = new Map();
+    for (const p of (config.profiles || [])) {
+      for (const pkg of (p.hide_pkg || [])) {
+        if (!hmaHiddenSlots.has(pkg)) hmaHiddenSlots.set(pkg, []);
+        hmaHiddenSlots.get(pkg).push(p.slot);
+      }
+      if (p.mode === "allowlist") {
+        for (const pkg of (p.allow_pkg || [])) {
+          if (!hmaAllowSlots.has(pkg)) hmaAllowSlots.set(pkg, []);
+          hmaAllowSlots.get(pkg).push(p.slot);
+        }
+      }
+    }
+
     const slice = filtered.slice(0, renderedLimit);
     const frag = document.createDocumentFragment();
     for (const app of slice) {
@@ -780,10 +795,32 @@
 
       sub.appendChild(uidChip);
       sub.appendChild(badge);
-      if (config.bindings && config.bindings.has(app.pkg)) {
+      if (currentListType === "hide") {
+        const slots = hmaHiddenSlots.get(app.pkg);
+        if (slots && slots.length > 0) {
+          const hmaTag = document.createElement("span");
+          hmaTag.className = "badge badge-green";
+          hmaTag.textContent = slots.length === 1
+            ? (lang === "zh" ? `HMA 隐藏 #${slots[0]}` : `HMA Hide #${slots[0]}`)
+            : (lang === "zh" ? `HMA 隐藏 · ${slots.length}槽` : `HMA Hide · ${slots.length} slots`);
+          sub.appendChild(hmaTag);
+        }
+      } else if (currentListType === "allow") {
+        const slots = hmaAllowSlots.get(app.pkg);
+        if (slots && slots.length > 0) {
+          const hmaTag = document.createElement("span");
+          hmaTag.className = "badge badge-green";
+          hmaTag.textContent = slots.length === 1
+            ? (lang === "zh" ? `HMA 放行 #${slots[0]}` : `HMA Allow #${slots[0]}`)
+            : (lang === "zh" ? `HMA 放行 · ${slots.length}槽` : `HMA Allow · ${slots.length} slots`);
+          sub.appendChild(hmaTag);
+        }
+      } else if (config.bindings && config.bindings.has(app.pkg)) {
         const hmaTag = document.createElement("span");
         hmaTag.className = "badge badge-green";
-        hmaTag.textContent = `HMA #${config.bindings.get(app.pkg)}`;
+        hmaTag.textContent = lang === "zh"
+          ? `HMA 受控 #${config.bindings.get(app.pkg)}`
+          : `HMA Scoped #${config.bindings.get(app.pkg)}`;
         sub.appendChild(hmaTag);
       }
       meta.appendChild(pkgEl);
@@ -821,12 +858,21 @@
     if (!Number.isFinite(callerUid) || !Number.isFinite(targetUid) || callerUid < 0 || targetUid < 0 || Math.floor(callerUid / 100000) > 2000 || Math.floor(targetUid / 100000) > 2000) {
       return { hidden: false, reason: "Invalid UID / userId range (> 2000)" };
     }
-    if (callerUid === targetUid) return { hidden: false, reason: "Caller == Target (self is never hidden)" };
-
     const tApp = targetUid % 100000;
     const cApp = callerUid % 100000;
     const tUser = Math.floor(targetUid / 100000);
     const cUser = Math.floor(callerUid / 100000);
+    const isSandbox = cApp >= 20000 && cApp <= 29999;
+    const hostApp = isSandbox ? (cApp - 10000) : cApp;
+
+    if (cUser === tUser && hostApp === tApp) {
+      return {
+        hidden: false,
+        reason: isSandbox
+          ? `SDK Sandbox caller ${cApp} querying its own host app ${hostApp} (host is never hidden)`
+          : "Caller == Target (self is never hidden)",
+      };
+    }
 
     if (tApp < 10000 || tApp > 19999) {
       return { hidden: false, reason: `Target appId ${tApp} is outside regular app range [10000..19999] (system / sandbox / isolated canary preserved)` };
@@ -854,16 +900,19 @@
     }
 
     let profId = 0;
-    if (cApp >= 10000 && cApp <= 19999) {
-      if (exemptSet.has(cApp)) return { hidden: false, reason: `Caller appId ${cApp} is in caller exempt list` };
-      profId = callerSlotMap.get(cApp) || 0;
-      if (!profId && config.caller_mode === "scoped" && !scopeSet.has(cApp)) {
-        return { hidden: false, reason: `Caller appId ${cApp} is not in HMA-OSS / caller scope (pass-through)` };
+    if ((cApp >= 10000 && cApp <= 19999) || isSandbox) {
+      if (isSandbox && !config.filter_sandbox) {
+        return { hidden: false, reason: `SDK Sandbox caller ${cApp} is not filtered (flag off)` };
+      }
+      if (exemptSet.has(hostApp)) {
+        return { hidden: false, reason: `${isSandbox ? `SDK Sandbox host appId ${hostApp}` : `Caller appId ${cApp}`} is in caller exempt list` };
+      }
+      profId = callerSlotMap.get(hostApp) || 0;
+      if (!profId && config.caller_mode === "scoped" && !scopeSet.has(hostApp)) {
+        return { hidden: false, reason: `${isSandbox ? `SDK Sandbox host appId ${hostApp}` : `Caller appId ${cApp}`} is not in HMA-OSS / caller scope (pass-through)` };
       }
     } else if (cApp >= 90000 && cApp <= 99999) {
       if (!config.filter_isolated) return { hidden: false, reason: `Isolated caller ${cApp} is not filtered (flag off)` };
-    } else if (cApp >= 20000 && cApp <= 29999) {
-      if (!config.filter_sandbox) return { hidden: false, reason: `SDK Sandbox caller ${cApp} is not filtered (flag off)` };
     } else {
       return { hidden: false, reason: `Privileged/system caller appId ${cApp} is never filtered` };
     }
@@ -897,7 +946,7 @@
       return { hidden: false, reason: `${scopeLabel} (${effMode}): target appId ${tApp} is in Allowlist` };
     }
 
-    if (config.hide_cross_user && cUser !== tUser && cApp !== tApp) {
+    if (config.hide_cross_user && cUser !== tUser && hostApp !== tApp) {
       return { hidden: true, reason: `Cross-user probe blocked (caller user ${cUser} != target user ${tUser})` };
     }
 
