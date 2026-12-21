@@ -7,6 +7,7 @@ on:
       - 'module/**'
       - 'kernel/**'
       - 'tools/**'
+      - 'zygisk/**'
       - '.github/workflows/build.yaml'
     tags:
       - 'v*'
@@ -90,10 +91,43 @@ jobs:
           path: fgpctl
           if-no-files-found: error
 
+  build-zygisk:
+    name: 'Build ARM64 Zygisk system_server bridge'
+    runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.event.head_commit.message, '[skip ci]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build arm64-v8a.so
+        run: |
+            NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+            if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+              NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n1)
+            fi
+            TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            "$TOOLCHAIN/aarch64-linux-android29-clang++" \
+              -std=c++17 -shared -fPIC -Os -Wall -Wextra -Werror \
+              -static-libstdc++ -fvisibility=hidden -fno-exceptions -fno-rtti \
+              -ffunction-sections -fdata-sections \
+              -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,--build-id=none \
+              -o arm64-v8a.so zygisk/fgp_zygisk.cpp
+            "$TOOLCHAIN/llvm-strip" -s arm64-v8a.so
+            "$TOOLCHAIN/llvm-readelf" -d arm64-v8a.so | grep NEEDED || true
+            ls -lh arm64-v8a.so
+
+      - name: Upload zygisk arm64-v8a.so
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          name: "zygisk_arm64-v8a.so"
+          path: arm64-v8a.so
+          if-no-files-found: error
+
   merge:
     name: Create and upload module ZIP
     runs-on: ubuntu-latest
-    needs: [build, build-ctl]
+    needs: [build, build-ctl, build-zygisk]
     permissions:
       contents: write
     steps:
@@ -115,6 +149,12 @@ jobs:
         with:
           name: "fgpctl"
           path: module/bin
+
+      - name: Download zygisk bridge
+        uses: actions/download-artifact@v8
+        with:
+          name: "zygisk_arm64-v8a.so"
+          path: module/zygisk
 
       - name: Create module ZIP
         id: zip
@@ -167,7 +207,7 @@ jobs:
             }
             EOF
             if ! git diff --quiet update.json; then
-              rm -rf module/ko module/bin module/fgetpriority_*.zip
+              rm -rf module/ko module/bin module/zygisk module/fgetpriority_*.zip
               git config user.name "github-actions[bot]"
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
               git add update.json

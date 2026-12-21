@@ -24,8 +24,12 @@
  *   - Only regular app targets (appId in [10000, 19999]) may be hidden.
  *     System (<10000), SDK sandbox (20000..29999), and isolated (90000..99999)
  *     targets remain visible so canary probes pass.
- *   - Filter-isolated, filter-sandbox, and hide-cross-user default OFF to avoid
- *     isolated->host and cross-user self-twin canary detections out of the box.
+ *   - Filter-isolated and hide-cross-user default OFF to keep stealth safe out
+ *     of the box; filter-sandbox defaults ON because SDK Sandbox (20000..29999)
+ *     maps 1:1 to its host app (c_app - 10000) with host-self always allowed.
+ *   - Isolated callers (90000..99999) support lock-free per-UID host attribution
+ *     via fgp_iso_host[] (fed by optional system_server bridge) plus AppZygote
+ *     parent inheritance, gated behind FGP_FLAG_FILTER_ISOLATED (default OFF).
  *   - Configuration state is double-buffered (fgp_states[2]) and published via
  *     a single smp_store_release() index flip on TX_COMMIT so concurrent callers
  *     never observe torn bitmaps or temporary hide-all windows during apply.
@@ -40,8 +44,10 @@
 #define MIN_SDK_SANDBOX_UID      20000U
 #define MAX_SDK_SANDBOX_UID      29999U
 
-#define MIN_ISOLATED_PROCESS_UID 90000U
-#define MAX_ISOLATED_PROCESS_UID 99999U
+#define MIN_ISOLATED_PROCESS_UID    90000U
+#define MIN_STANDALONE_ISOLATED_UID 99000U
+#define MAX_ISOLATED_PROCESS_UID    99999U
+#define ISO_APPID_COUNT             (MAX_ISOLATED_PROCESS_UID - MIN_ISOLATED_PROCESS_UID + 1U)
 
 #define AID_USER_OFFSET          100000U
 #define MAX_ANDROID_USER_ID      2000U
@@ -73,10 +79,10 @@
 #define FGP_FLAG_MASK            0x1FU
 
 /*
- * Safe stealth defaults: isolated/sandbox/cross-user filtering are opt-in so
- * isolated->host and cross-user canaries are never tripped unexpectedly.
+ * Safe stealth defaults: filter-sandbox is ON (deterministic host = c_app - 10000
+ * with host-self exemption); filter-isolated and hide-cross-user remain opt-in.
  */
-#define FGP_DEFAULT_FLAGS (FGP_FLAG_ENABLED | FGP_FLAG_REQUIRE_SECCOMP)
+#define FGP_DEFAULT_FLAGS (FGP_FLAG_ENABLED | FGP_FLAG_FILTER_SANDBOX | FGP_FLAG_REQUIRE_SECCOMP)
 
 /*
  * Stealth root-only in-band control protocol via native ARM64 sys_getpriority:
@@ -114,9 +120,17 @@
 #define FGP_TX_BEGIN_ZERO        0U
 #define FGP_TX_BEGIN_CLONE       1U
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
+/*
+ * Isolated host attribution via FGP_OP_SET_CALLER_MODE (lock-free, no TX):
+ *   arg = FGP_ISO_HOST_ARG_BASE + (iso_appid - 90000)  [0x8000..0xA70F]
+ *   x3  = host_appid (10000..19999) or 0 to clear
+ */
+#define FGP_ISO_HOST_ARG_BASE    0x8000U
 
 /* FGP_OP_GET_STATUS queries (pure read-only on active state + explicit x3 slot) */
 #define FGP_STAT_PACKED          0x0000U /* Packed status word in low 32 bits of x2 */
+#define FGP_STAT_ISO_COUNT       0x0001U /* Count of non-zero fgp_iso_host[] entries */
+#define FGP_STAT_ISO_QUERY       0x0002U /* Query host_appid for x3=iso_appid (90000..99999) */
 #define FGP_STAT_HIDE_BASE       0x4000U /* + (appId - 10000) */
 #define FGP_STAT_ALLOW_BASE      0x8000U /* + (appId - 10000) */
 #define FGP_STAT_SCOPE_BASE      0xC000U /* + (appId - 10000) */
@@ -188,6 +202,13 @@ static struct fgp_state fgp_states[2] = {
 };
 static u32 fgp_active_idx = 0U;
 static DEFINE_SPINLOCK(fgp_ctl_lock);
+
+/*
+ * Lock-free runtime mapping from isolated appId (90000..99999) -> host appId
+ * (10000..19999, or 0 = unmapped). Kept outside fgp_states[2] so WebUI/HMA
+ * config reloads never wipe live isolated process ownership.
+ */
+static u16 fgp_iso_host[ISO_APPID_COUNT];
 
 static __always_inline u32 uid_to_appid(u32 uid)
 {
@@ -350,6 +371,33 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	u32 res = 0U;
 	bool ok = false;
 
+	/* Lock-free isolated host mapping write (x3 = host_appid or 0, outside TX) */
+	if (op == FGP_OP_SET_CALLER_MODE &&
+	    arg >= FGP_ISO_HOST_ARG_BASE &&
+	    arg < FGP_ISO_HOST_ARG_BASE + ISO_APPID_COUNT) {
+		u32 iso_idx = arg - FGP_ISO_HOST_ARG_BASE;
+		u32 host_app = (u32)uregs->regs[3];
+
+		if (host_app == 0U || is_regular_appid(host_app)) {
+			WRITE_ONCE(fgp_iso_host[iso_idx], (u16)host_app);
+			ok = true;
+		}
+		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
+		return INVALID_UID;
+	}
+
+	/* Lock-free isolated host query (x3 = iso_appid in 90000..99999) */
+	if (op == FGP_OP_GET_STATUS && arg == FGP_STAT_ISO_QUERY) {
+		u32 iso_app = (u32)uregs->regs[3];
+
+		if (is_isolated_appid(iso_app)) {
+			res = (u32)READ_ONCE(fgp_iso_host[iso_app - MIN_ISOLATED_PROCESS_UID]);
+			ok = true;
+		}
+		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
+		return INVALID_UID;
+	}
+
 	if (slot > FGP_MAX_PROFILES) {
 		uregs->regs[2] = FGP_CTL_NACK_MAGIC;
 		return INVALID_UID;
@@ -375,6 +423,15 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			      ((act->caller_mode & 0x1U) << 4) |
 			      ((act->flags & FGP_FLAG_MASK) << 8) |
 			      ((pcnt & 0x3FU) << 16);
+			ok = true;
+		} else if (arg == FGP_STAT_ISO_COUNT) {
+			u32 cnt = 0U, i;
+
+			for (i = 0U; i < ISO_APPID_COUNT; i++) {
+				if (READ_ONCE(fgp_iso_host[i]) != 0U)
+					cnt++;
+			}
+			res = cnt;
 			ok = true;
 		} else if (arg >= FGP_STAT_HIDE_BASE && arg < FGP_STAT_HIDE_BASE + APPID_COUNT) {
 			res = fgp_slot_test_hidden(&act->slots[slot], arg - FGP_STAT_HIDE_BASE) ? 1U : 0U;
@@ -538,6 +595,35 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 }
 
 /*
+ * Caller-only lookup of isolated process host appId (10000..19999 or 0).
+ * Never depends on target `who`, so it introduces no target timing channel.
+ */
+static __always_inline u32 fgp_lookup_iso_host(u32 c_app)
+{
+	u32 h = (u32)READ_ONCE(fgp_iso_host[c_app - MIN_ISOLATED_PROCESS_UID]);
+
+	if (h)
+		return h;
+#ifdef __KERNEL__
+	/* AppZygote workers (90000..98999) inherit host ownership from real_parent */
+	if (c_app < MIN_STANDALONE_ISOLATED_UID) {
+		rcu_read_lock();
+		struct task_struct *parent = rcu_dereference(current->real_parent);
+
+		if (parent) {
+			u32 pval = __task_cred(parent)->uid.val;
+			u32 p_app = pval - uid_to_userid(pval) * AID_USER_OFFSET;
+
+			if (is_isolated_appid(p_app))
+				h = (u32)READ_ONCE(fgp_iso_host[p_app - MIN_ISOLATED_PROCESS_UID]);
+		}
+		rcu_read_unlock();
+	}
+#endif
+	return h;
+}
+
+/*
  * Branchless, constant-memory-access UID policy check.
  *
  * Eliminates target-dependent early returns (e.g. 9999 vs 19998 vs 20000
@@ -570,16 +656,27 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 
 	u32 c_reg = (u32)is_regular_appid(c_app);
 	u32 c_sbx = (u32)is_sandbox_appid(c_app);
+	u32 c_iso = (u32)is_isolated_appid(c_app);
 	u32 c_sbx_en = c_sbx & (u32)!!(flags & FGP_FLAG_FILTER_SANDBOX);
-	u32 c_mapped = c_reg | c_sbx_en;
+	u32 c_iso_en = c_iso & (u32)!!(flags & FGP_FLAG_FILTER_ISOLATED);
+
+	u32 iso_host = 0U;
+	if (unlikely(c_iso_en))
+		iso_host = fgp_lookup_iso_host(c_app);
+	u32 iso_has_host = (u32)is_regular_appid(iso_host);
+
+	u32 c_mapped = c_reg | c_sbx_en | (c_iso_en & iso_has_host);
+	u32 c_iso_unmapped = c_iso_en & (iso_has_host ^ 1U);
 
 	/*
-	 * SDK Sandbox (20000..29999) has a fixed AOSP 1:1 offset to its host app
-	 * (host_app = c_app - 10000). Map it into the exact same caller_eff[]
-	 * entry and profile slot as its host, and treat querying the host app in
-	 * the same user as self so a sandbox can never detect a host canary.
+	 * Resolve caller's host appId:
+	 *   - Regular app (10000..19999): host_app = c_app
+	 *   - SDK Sandbox (20000..29999): host_app = c_app - 10000 (AOSP 1:1 offset)
+	 *   - Mapped isolated (90000..99999): host_app = iso_host (10000..19999)
+	 * Querying host_app in the same user is treated as self (never hidden).
 	 */
 	u32 host_app = c_app - ((MIN_SDK_SANDBOX_UID - MIN_APP_PROCESS_UID) & (0U - c_sbx));
+	host_app = (host_app & (0U - (iso_has_host ^ 1U))) | (iso_host & (0U - iso_has_host));
 	u32 is_self = (u32)(c_uid == w_uid) & (u32)(host_app == w_app);
 
 	u32 w_reg = (u32)is_regular_appid(w_app);
@@ -595,8 +692,7 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	u8 eff = st->caller_eff[c_idx];
 
 	u32 c_mapped_active = c_mapped & (u32)(eff != FGP_CALLER_EFF_PASS);
-	u32 c_iso_active = (u32)is_isolated_appid(c_app) & (u32)!!(flags & FGP_FLAG_FILTER_ISOLATED);
-	u32 caller_active = c_mapped_active | c_iso_active;
+	u32 caller_active = c_mapped_active | c_iso_unmapped;
 
 	/* Uniform slot selection: 0 = global, 1..32 = bound per-caller profile */
 	u32 slot = (u32)eff & (0U - (c_mapped_active & (u32)(eff <= FGP_MAX_PROFILES)));

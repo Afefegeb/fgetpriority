@@ -30,6 +30,10 @@ typedef unsigned long size_t;
 #define MAX_APP_PROCESS_UID      19999U
 #define APPID_COUNT              (MAX_APP_PROCESS_UID - MIN_APP_PROCESS_UID + 1U)
 
+#define MIN_ISOLATED_PROCESS_UID 90000U
+#define MAX_ISOLATED_PROCESS_UID 99999U
+#define ISO_APPID_COUNT          (MAX_ISOLATED_PROCESS_UID - MIN_ISOLATED_PROCESS_UID + 1U)
+
 #define FGP_MODE_BLACKLIST       0U
 #define FGP_MODE_ALLOWLIST       1U
 #define FGP_MODE_ALL             2U
@@ -71,8 +75,11 @@ typedef unsigned long size_t;
 #define FGP_TX_BEGIN_ZERO        0U
 #define FGP_TX_BEGIN_CLONE       1U
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
+#define FGP_ISO_HOST_ARG_BASE    0x8000U
 
 #define FGP_STAT_PACKED          0x0000U
+#define FGP_STAT_ISO_COUNT       0x0001U
+#define FGP_STAT_ISO_QUERY       0x0002U
 #define FGP_STAT_HIDE_BASE       0x4000U
 #define FGP_STAT_ALLOW_BASE      0x8000U
 #define FGP_STAT_SCOPE_BASE      0xC000U
@@ -608,6 +615,9 @@ static int cmd_status(void)
 		return 0;
 	}
 
+	uint32_t iso_mapped = 0;
+	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_ISO_COUNT, 0, &iso_mapped);
+
 	uint32_t btype = packed & 0x3U;
 	uint32_t mode = (packed >> 2) & 0x3U;
 	uint32_t cmode = (packed >> 4) & 0x1U;
@@ -632,6 +642,8 @@ static int cmd_status(void)
 	out_i64(flags);
 	out_str(",\"profiles\":");
 	out_i64(active_profiles);
+	out_str(",\"iso_mapped\":");
+	out_i64(iso_mapped);
 	out_str(",\"enabled\":");
 	out_str((flags & FGP_FLAG_ENABLED) ? "true" : "false");
 	out_str(",\"filter_isolated\":");
@@ -665,10 +677,49 @@ static int cmd_probe(const char *uid_str)
 	return 0;
 }
 
+static int normalize_iso_appid(uint32_t raw, uint32_t *out)
+{
+	uint32_t app = raw % 100000U;
+	if (app < MIN_ISOLATED_PROCESS_UID || app > MAX_ISOLATED_PROCESS_UID)
+		return -1;
+	*out = app;
+	return 0;
+}
+
+static int cmd_iso(int argc, char **argv)
+{
+	if (argc < 4)
+		return 2;
+	uint32_t iso_app = 0;
+	if (parse_u32(argv[3], &iso_app) != 0 || normalize_iso_appid(iso_app, &iso_app) != 0)
+		return 2;
+
+	if (c_strcmp(argv[2], "get") == 0) {
+		uint32_t host = 0;
+		if (!send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_ISO_QUERY, iso_app, &host))
+			return 1;
+		out_i64(host);
+		out_str("\n");
+		return 0;
+	}
+	if (c_strcmp(argv[2], "clear") == 0) {
+		uint32_t arg = FGP_ISO_HOST_ARG_BASE + (iso_app - MIN_ISOLATED_PROCESS_UID);
+		return send_ctl(FGP_OP_SET_CALLER_MODE, arg, 0) ? 0 : 1;
+	}
+	if (c_strcmp(argv[2], "set") == 0 && argc >= 5) {
+		uint32_t host_app = 0;
+		if (parse_u32(argv[4], &host_app) != 0 || normalize_appid(host_app, &host_app) != 0)
+			return 2;
+		uint32_t arg = FGP_ISO_HOST_ARG_BASE + (iso_app - MIN_ISOLATED_PROCESS_UID);
+		return send_ctl(FGP_OP_SET_CALLER_MODE, arg, host_app) ? 0 : 1;
+	}
+	return 2;
+}
+
 int fgpctl_main(int argc, char **argv)
 {
 	if (argc < 2) {
-		err_str("usage: fgpctl <ping|status|reset|mode|caller-mode|flags|hide|allow|scope|exempt|bind|apply|probe>\n");
+		err_str("usage: fgpctl <ping|status|reset|mode|caller-mode|flags|hide|allow|scope|exempt|bind|iso|apply|probe>\n");
 		return 2;
 	}
 
@@ -734,6 +785,8 @@ int fgpctl_main(int argc, char **argv)
 	     c_strcmp(cmd, "scope") == 0 || c_strcmp(cmd, "exempt") == 0) && argc >= 3) {
 		return list_op_exec(cmd, argv[2], argc >= 4 ? argv[3] : NULL, 0, 1);
 	}
+	if (c_strcmp(cmd, "iso") == 0)
+		return cmd_iso(argc, argv);
 	if (c_strcmp(cmd, "apply") == 0 && argc >= 3)
 		return cmd_apply(argv[2]);
 	if (c_strcmp(cmd, "probe") == 0 && argc >= 3)
