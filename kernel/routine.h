@@ -126,7 +126,7 @@
  *   x3  = ((u64)iso_user_id << 16) | host_appid (10000..19999 or 0 to clear)
  */
 #define FGP_ISO_HOST_ARG_BASE    0x8000U
-#define FGP_ISO_NON0_MAX         32U
+#define FGP_ISO_NON0_MAX         128U
 
 /* FGP_OP_GET_STATUS queries (pure read-only on active state + explicit x3 slot) */
 #define FGP_STAT_PACKED          0x0000U /* Packed status word in low 32 bits of x2 */
@@ -215,6 +215,7 @@ static DEFINE_SPINLOCK(fgp_ctl_lock);
 static u16 fgp_iso_host[ISO_APPID_COUNT];
 static u64 fgp_iso_non0[FGP_ISO_NON0_MAX];
 static u32 fgp_iso_non0_next = 0U;
+static u32 fgp_iso_mapped_cnt = 0U;
 
 static __always_inline u32 fgp_iso_table_get(u32 iso_user, u32 iso_app)
 {
@@ -234,22 +235,30 @@ static __always_inline u32 fgp_iso_table_get(u32 iso_user, u32 iso_app)
 
 static void fgp_iso_table_set(u32 iso_user, u32 iso_app, u32 host_app)
 {
+	spin_lock(&fgp_ctl_lock);
 	if (likely(iso_user == 0U)) {
-		WRITE_ONCE(fgp_iso_host[iso_app - MIN_ISOLATED_PROCESS_UID], (u16)host_app);
+		u32 idx = iso_app - MIN_ISOLATED_PROCESS_UID;
+		u16 prev = fgp_iso_host[idx];
+		WRITE_ONCE(fgp_iso_host[idx], (u16)host_app);
+		if (prev == 0U && host_app != 0U)
+			WRITE_ONCE(fgp_iso_mapped_cnt, fgp_iso_mapped_cnt + 1U);
+		else if (prev != 0U && host_app == 0U && fgp_iso_mapped_cnt > 0U)
+			WRITE_ONCE(fgp_iso_mapped_cnt, fgp_iso_mapped_cnt - 1U);
+		spin_unlock(&fgp_ctl_lock);
 		return;
 	}
 
-	unsigned long irqflags;
 	u32 full_uid = iso_user * AID_USER_OFFSET + iso_app;
 	u64 packed = host_app ? (((u64)full_uid << 16) | (u64)host_app) : 0ULL;
 	u32 i, empty = FGP_ISO_NON0_MAX;
 
-	spin_lock_irqsave(&fgp_ctl_lock, irqflags);
 	for (i = 0U; i < FGP_ISO_NON0_MAX; i++) {
 		u64 ent = fgp_iso_non0[i];
 		if ((u32)(ent >> 16) == full_uid && (ent & 0xFFFFU) != 0U) {
 			WRITE_ONCE(fgp_iso_non0[i], packed);
-			spin_unlock_irqrestore(&fgp_ctl_lock, irqflags);
+			if (host_app == 0U && fgp_iso_mapped_cnt > 0U)
+				WRITE_ONCE(fgp_iso_mapped_cnt, fgp_iso_mapped_cnt - 1U);
+			spin_unlock(&fgp_ctl_lock);
 			return;
 		}
 		if (ent == 0ULL && empty == FGP_ISO_NON0_MAX)
@@ -257,9 +266,12 @@ static void fgp_iso_table_set(u32 iso_user, u32 iso_app, u32 host_app)
 	}
 	if (host_app != 0U) {
 		u32 slot = (empty < FGP_ISO_NON0_MAX) ? empty : (fgp_iso_non0_next++ % FGP_ISO_NON0_MAX);
+		u64 old = fgp_iso_non0[slot];
 		WRITE_ONCE(fgp_iso_non0[slot], packed);
+		if ((old & 0xFFFFU) == 0U)
+			WRITE_ONCE(fgp_iso_mapped_cnt, fgp_iso_mapped_cnt + 1U);
 	}
-	spin_unlock_irqrestore(&fgp_ctl_lock, irqflags);
+	spin_unlock(&fgp_ctl_lock);
 }
 
 static __always_inline u32 uid_to_appid(u32 uid)
@@ -481,17 +493,7 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			      ((pcnt & 0x3FU) << 16);
 			ok = true;
 		} else if (arg == FGP_STAT_ISO_COUNT) {
-			u32 cnt = 0U, i;
-
-			for (i = 0U; i < ISO_APPID_COUNT; i++) {
-				if (READ_ONCE(fgp_iso_host[i]) != 0U)
-					cnt++;
-			}
-			for (i = 0U; i < FGP_ISO_NON0_MAX; i++) {
-				if ((READ_ONCE(fgp_iso_non0[i]) & 0xFFFFU) != 0U)
-					cnt++;
-			}
-			res = cnt;
+			res = READ_ONCE(fgp_iso_mapped_cnt);
 			ok = true;
 		} else if (arg >= FGP_STAT_HIDE_BASE && arg < FGP_STAT_HIDE_BASE + APPID_COUNT) {
 			res = fgp_slot_test_hidden(&act->slots[slot], arg - FGP_STAT_HIDE_BASE) ? 1U : 0U;
@@ -524,9 +526,8 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		return INVALID_UID;
 	}
 
-	/* Mutating operations: serialized under spinlock, operate ONLY on shadow buffer */
-	unsigned long irqflags;
-	spin_lock_irqsave(&fgp_ctl_lock, irqflags);
+	/* Mutating operations: serialized under spinlock (syscall context only, no IRQ disable) */
+	spin_lock(&fgp_ctl_lock);
 
 	u32 act_idx = fgp_active_idx & 1U;
 	u32 shd_idx = act_idx ^ 1U;
@@ -648,7 +649,7 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		break;
 	}
 
-	spin_unlock_irqrestore(&fgp_ctl_lock, irqflags);
+	spin_unlock(&fgp_ctl_lock);
 
 	uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
 	return INVALID_UID;

@@ -94,26 +94,41 @@ static noinline uintptr_t fgp_unwrap_cfi_jt(uintptr_t addr)
 }
 
 /*
- * Find an external unconditional tail-call `b <target>` inside a small syscall
- * wrapper (e.g. LTO-outlined `__arm64_sys_*` -> `__do_sys_*.llvm.*`).
+ * Collect up to `max_out` unique external `b` or `bl` branch targets inside a
+ * small syscall wrapper (e.g. ThinLTO + PAC/SCS outlined `__arm64_sys_*` ->
+ * `__do_sys_*.llvm.*`), skipping cold-path failures when callers probe them.
  */
-static noinline uintptr_t fgp_find_tail_branch(uintptr_t start_addr, ptrdiff_t width, uintptr_t exclude_addr)
+static noinline unsigned int fgp_collect_ext_branches(uintptr_t start_addr, ptrdiff_t width,
+						      uintptr_t exclude_addr,
+						      uintptr_t *out, unsigned int max_out)
 {
 	uintptr_t end_addr = start_addr + width;
 	uintptr_t curr = start_addr;
+	unsigned int count = 0;
 
-	while (curr < end_addr) {
+	while (curr < end_addr && count < max_out) {
 		uint32_t insn = 0;
 		if (!copy_from_kernel_nofault(&insn, (void *)curr, sizeof(insn)) &&
-		    aarch64_insn_is_b(insn)) {
+		    (aarch64_insn_is_b(insn) || aarch64_insn_is_bl(insn))) {
 			uintptr_t dst = curr + aarch64_get_branch_offset(insn);
-			if ((dst < start_addr || dst >= end_addr) && dst != exclude_addr)
-				return fgp_unwrap_cfi_jt(dst);
+			if ((dst < start_addr || dst >= end_addr) && dst != exclude_addr) {
+				uintptr_t unwrapped = fgp_unwrap_cfi_jt(dst);
+				bool dup = false;
+				unsigned int i;
+				for (i = 0; i < count; i++) {
+					if (out[i] == unwrapped) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup && unwrapped != exclude_addr)
+					out[count++] = unwrapped;
+			}
 		}
 		curr += sizeof(uint32_t);
 	}
 
-	return 0;
+	return count;
 }
 
 nodiscard static noinline int arm64_branch_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type)

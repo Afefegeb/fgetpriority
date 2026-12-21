@@ -217,18 +217,18 @@ bootstrap:;
 	if (err)
 		return err;
 resolve:
+	/* Optional for kprobe fallback: leave NULL so getpriority_hook_init() degrades gracefully */
 	aarch64_insn_gen_branch_imm_fn = (uintptr_t)kallsyms_lookup_name("aarch64_insn_gen_branch_imm");
-	if (!aarch64_insn_gen_branch_imm_fn)
-		return -ENOENT;
-
 	aarch64_insn_patch_text_fn = (uintptr_t)kallsyms_lookup_name("aarch64_insn_patch_text");
-	if (!aarch64_insn_patch_text_fn)
-		return -ENOENT;
 
 	smp_mb();
 
 	return 0;
 }
+
+static bool force_kprobe = false;
+module_param(force_kprobe, bool, 0444);
+MODULE_PARM_DESC(force_kprobe, "Skip raw branch patching and use kprobe backend directly");
 
 static struct kobject *mod_kobj_parent_backup = nullptr;
 
@@ -300,12 +300,16 @@ static int __init fgetpriority_init(void)
 	if (err)
 		return err;
 #endif
-	int ret = getpriority_hook_init();
+	int ret =
+#ifdef MODULE
+		force_kprobe ? -EOPNOTSUPP :
+#endif
+		getpriority_hook_init();
 	pr_info("init: ret: %d\n", ret);
 	if (!ret)
 		goto done;
 
-	pr_info("init: raw branch patching fail! falling back to kprobes!\n");
+	pr_info("init: raw branch patching skipped/failed (%d), falling back to kprobes!\n", ret);
 	ret = getpriority_kp_init();
 	if (!ret)
 		goto done;
@@ -333,8 +337,10 @@ static void __exit fgetpriority_exit(void)
 	int r = getpriority_hook_exit();
 	if (r)
 		pr_info("%s: ret: %d \n", __func__, r);
-	else
+	else {
 		synchronize_rcu();
+		fgp_unpatch_orig_trampoline();
+	}
 
 	getpriority_kp_exit();
 	pr_info("exit: ignore rmmod dmesg splat. #notabug\n");

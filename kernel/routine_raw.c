@@ -246,14 +246,18 @@ static int fgp_patch_syscall_group(const struct fgp_syscall_group *grp,
 			return ret;
 
 		/*
-		 * If the syscall entry is a thin wrapper (<= 128B) that tail-calls an
-		 * LTO-outlined body (e.g. __do_sys_*.llvm.*), follow that single tail jump.
+		 * If the syscall entry is a thin wrapper (<= 128B) that calls/tail-calls
+		 * an LTO-outlined body (e.g. __do_sys_*.llvm.* under ThinLTO + PAC/SCS),
+		 * probe every external b/bl target (skipping cold paths like __stack_chk_fail).
 		 */
 		if (sz <= 128) {
-			uintptr_t outlined = fgp_find_tail_branch(callsite, sz, sym_primary);
-			if (outlined) {
-				size_t osz = get_ksym_size(outlined, estimate_sz);
-				ret = fgp_try_patch_target(outlined, osz, sym_primary, sym_alt, hook_addr);
+			uintptr_t cands[8];
+			unsigned int n = fgp_collect_ext_branches(callsite, sz, sym_primary,
+								  cands, ARRAY_SIZE(cands));
+			unsigned int j;
+			for (j = 0; j < n; j++) {
+				size_t osz = get_ksym_size(cands[j], estimate_sz);
+				ret = fgp_try_patch_target(cands[j], osz, sym_primary, sym_alt, hook_addr);
 				if (!ret)
 					return 0;
 				if (ret != -ENOENT)
@@ -287,6 +291,10 @@ static void getpriority_hook_rollback(void)
 
 static __init int getpriority_hook_init(void)
 {
+#ifdef MODULE
+	if (!aarch64_insn_gen_branch_imm_fn || !aarch64_insn_patch_text_fn)
+		return -ENOENT;
+#endif
 	uintptr_t symbol_raw = kallsyms_lookup_name("find_user");
 	uintptr_t symbol_addr = fgp_unwrap_cfi_jt(symbol_raw);
 	uintptr_t symbol_cfi_jt = kallsyms_lookup_name("find_user.cfi_jt");

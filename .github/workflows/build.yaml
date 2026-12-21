@@ -114,6 +114,10 @@ jobs:
               -o arm64-v8a.so zygisk/fgp_zygisk.cpp
             "$TOOLCHAIN/llvm-strip" -s arm64-v8a.so
             "$TOOLCHAIN/llvm-readelf" -d arm64-v8a.so | grep NEEDED || true
+            if "$TOOLCHAIN/llvm-readelf" -l arm64-v8a.so | grep -qw TLS; then
+              echo "ERROR: arm64-v8a.so must not contain PT_TLS!" >&2
+              exit 1
+            fi
             ls -lh arm64-v8a.so
 
       - name: Upload zygisk arm64-v8a.so

@@ -4,19 +4,21 @@
  *
  * Architecture:
  *   - Regular app processes: preAppSpecialize() immediately requests
- *     DLCLOSE_MODULE_LIBRARY with zero hooks, zero threads, zero Seccomp.
+ *     DLCLOSE_MODULE_LIBRARY with zero hooks, zero threads, zero PT_TLS,
+ *     zero Seccomp.
  *   - system_server only:
  *       * preServerSpecialize() opens one persistent root companion socket.
- *       * postServerSpecialize() installs read-only PLT hooks on
- *         libandroid_runtime.so (connect / close / sendmsg / send / sendto / write)
- *         to passively inspect Zygote/USAP launch arguments sent by ZygoteProcess.
+ *       * postServerSpecialize() creates a pthread_key (no PT_TLS segment) and
+ *         installs read-only PLT hooks on libandroid_runtime.so (and close on
+ *         libjavacore.so) to passively inspect Zygote/USAP launch arguments.
  *       * Whenever --setuid=9xxxx (isolatedProcess or app_zygote) is observed,
  *         system_server synchronously notifies the root companion BEFORE
- *         forwarding the final chunk to zygote64, guaranteeing 0 TOCTOU race.
- *       * Root companion resolves the unforgeable host appId (stat(app_data_dir)
- *         first, /data/system/packages.list cache fallback) and pushes a single
- *         lock-free FGP_OP_SET_CALLER_MODE (0x8000 + iso_idx) syscall to the
- *         fgetpriority kernel module.
+ *         forwarding the final chunk to zygote64 (0 TOCTOU race), rolling back
+ *         parser state on EINTR / partial writes so the stream never desyncs.
+ *       * Root companion resolves the unforgeable host appId in priority order:
+ *         stat(app_data_dir) -> --package-name= -> data_dir basename -> nice_name,
+ *         pushes a single lock-free control op to fgetpriority.ko, and keeps a
+ *         64-entry replay cache to survive early-boot races or WebUI ko reloads.
  *
  * Works even under strict Zygisk "Enforce DenyList" (0 injection into target
  * apps) because system_server is never on the DenyList.
@@ -57,7 +59,9 @@ static constexpr uint32_t kMaxIsoUid          = 99999U;
 static constexpr uint32_t kUserOffset         = 100000U;
 
 static constexpr uint32_t kFgpCtlMagic        = 0xF6900000U;
+static constexpr uint32_t kFgpOpGetStatus     = 0x1U;
 static constexpr uint32_t kFgpOpSetCallerMode = 0x5U;
+static constexpr uint32_t kFgpStatIsoCount    = 0x0001U;
 static constexpr uint32_t kFgpIsoHostArgBase  = 0x8000U;
 static constexpr uint64_t kFgpCtlInMagic      = 0x000000005A5A0000ULL;
 static constexpr uint64_t kFgpCtlAckMagic     = 0xA5A5000000000000ULL;
@@ -69,6 +73,7 @@ struct IsoReport {
     uint32_t seq;
     uint32_t iso_uid;
     uint32_t flags;
+    char package_name[192];
     char app_data_dir[256];
     char nice_name[256];
 };
@@ -155,6 +160,7 @@ struct StreamParser {
     int32_t remaining = 0;
     int32_t uid = -1;
     uint32_t flags = 0;
+    char package_name[192] = {};
     char app_data_dir[256] = {};
     char nice_name[256] = {};
     char line[512] = {};
@@ -165,6 +171,7 @@ struct StreamParser {
         remaining = 0;
         uid = -1;
         flags = 0;
+        package_name[0] = '\0';
         app_data_dir[0] = '\0';
         nice_name[0] = '\0';
     }
@@ -188,6 +195,7 @@ struct StreamParser {
         }
 
         static constexpr size_t kSetuidLen      = sizeof("--setuid=") - 1;
+        static constexpr size_t kPkgNameLen     = sizeof("--package-name=") - 1;
         static constexpr size_t kAppDataDirLen  = sizeof("--app-data-dir=") - 1;
         static constexpr size_t kNiceNameLen    = sizeof("--nice-name=") - 1;
         static constexpr size_t kChildZygoteLen = sizeof("--start-child-zygote") - 1;
@@ -195,6 +203,8 @@ struct StreamParser {
         if (len > kSetuidLen && std::memcmp(s, "--setuid=", kSetuidLen) == 0) {
             int32_t v = -1;
             if (parse_nonneg_int(s + kSetuidLen, len - kSetuidLen, &v)) uid = v;
+        } else if (len > kPkgNameLen && std::memcmp(s, "--package-name=", kPkgNameLen) == 0) {
+            copy_bounded(package_name, sizeof(package_name), s + kPkgNameLen, len - kPkgNameLen);
         } else if (len > kAppDataDirLen && std::memcmp(s, "--app-data-dir=", kAppDataDirLen) == 0) {
             copy_bounded(app_data_dir, sizeof(app_data_dir), s + kAppDataDirLen, len - kAppDataDirLen);
         } else if (len > kNiceNameLen && std::memcmp(s, "--nice-name=", kNiceNameLen) == 0) {
@@ -211,6 +221,7 @@ struct StreamParser {
                     IsoReport rep{};
                     rep.iso_uid = static_cast<uint32_t>(uid);
                     rep.flags = flags;
+                    std::memcpy(rep.package_name, package_name, sizeof(rep.package_name));
                     std::memcpy(rep.app_data_dir, app_data_dir, sizeof(rep.app_data_dir));
                     std::memcpy(rep.nice_name, nice_name, sizeof(rep.nice_name));
                     emit(rep);
@@ -257,12 +268,13 @@ namespace {
 
 using namespace fgp_iso;
 
-static constexpr const char *kDisableFlagPath = "/data/adb/fgetpriority/disable_zygisk";
+static constexpr const char *kDisableFlagPath  = "/data/adb/fgetpriority/disable_zygisk";
 static constexpr const char *kPackagesListPath = "/data/system/packages.list";
-static constexpr int kFdCacheSize = 1024;
-static constexpr int kMaxTrackedZygoteFds = 64;
-static constexpr int kCompanionTimeoutMs = 250;
+static constexpr int kFdCacheSize              = 8192;
+static constexpr int kMaxTrackedZygoteFds      = 64;
+static constexpr int kCompanionTimeoutMs       = 250;
 static constexpr uint32_t kMaxConsecutiveTimeouts = 8;
+static constexpr size_t kReplayCacheMax        = 64;
 
 enum FdClass : uint8_t {
     kFdUnknown = 0,
@@ -291,15 +303,34 @@ static pthread_mutex_t g_ipc_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_fd_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_fd_class[kFdCacheSize];
 static TrackedSlot g_slots[kMaxTrackedZygoteFds];
-static thread_local bool g_in_hook = false;
+
+/* Lazy pthread_key created ONLY in system_server (zero PT_TLS segment in ELF!) */
+static pthread_key_t g_in_hook_key;
+static bool g_in_hook_key_ready = false;
 
 static int (*g_orig_connect)(int, const struct sockaddr *, socklen_t) = nullptr;
 static int (*g_orig_close)(int) = nullptr;
+static int (*g_orig_javacore_close)(int) = nullptr;
 static ssize_t (*g_orig_sendmsg)(int, const struct msghdr *, int) = nullptr;
 static ssize_t (*g_orig_send)(int, const void *, size_t, int) = nullptr;
 static ssize_t (*g_orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = nullptr;
 static ssize_t (*g_orig_write)(int, const void *, size_t) = nullptr;
 static ssize_t (*g_orig_writev)(int, const struct iovec *, int) = nullptr;
+
+struct ReentryGuard {
+    bool entered = false;
+
+    ReentryGuard() {
+        if (!g_in_hook_key_ready) return;
+        if (pthread_getspecific(g_in_hook_key) != nullptr) return;
+        pthread_setspecific(g_in_hook_key, reinterpret_cast<void *>(1));
+        entered = true;
+    }
+
+    ~ReentryGuard() {
+        if (entered) pthread_setspecific(g_in_hook_key, nullptr);
+    }
+};
 
 static IoResult write_all_timeout(int fd, const void *buf, size_t len, int timeout_ms) {
     const auto *p = static_cast<const uint8_t *>(buf);
@@ -358,12 +389,11 @@ static void report_to_companion(IsoReport rep) {
                 g_unacked = 0;
                 if (ack_seq == rep.seq) break;
                 if (ack_seq > rep.seq) {
-                    /* Out-of-order stream corruption; close cleanly */
                     close(cfd);
                     __atomic_store_n(&g_comp_fd, -1, __ATOMIC_RELEASE);
                     break;
                 }
-                continue; /* Stale ACK from an earlier timed-out report; keep draining */
+                continue;
             }
             if (rd == IoResult::kBroken || ++g_unacked >= kMaxConsecutiveTimeouts) {
                 close(cfd);
@@ -408,7 +438,8 @@ static TrackedSlot *find_or_alloc_slot_locked(int fd) {
 }
 
 static void drop_fd_locked(int fd) {
-    if (fd >= 0 && fd < kFdCacheSize) g_fd_class[fd] = kFdUnknown;
+    if (fd >= 0 && fd < kFdCacheSize)
+        __atomic_store_n(&g_fd_class[fd], kFdUnknown, __ATOMIC_RELEASE);
     for (int i = 0; i < kMaxTrackedZygoteFds; i++) {
         if (g_slots[i].active && g_slots[i].fd == fd) {
             g_slots[i].active = false;
@@ -429,121 +460,200 @@ static bool probe_is_zygote_fd(int fd) {
     return is_zygote_sock_name(sun.sun_path, plen);
 }
 
-static void inspect_bytes(int fd, const void *buf, size_t len) {
-    if (fd < 0 || !buf || len == 0 || __atomic_load_n(&g_comp_fd, __ATOMIC_ACQUIRE) < 0) return;
+/*
+ * Fast-path lock-free filter + transactional StreamParser snapshot:
+ *   - Non-zygote fds (99.99% of calls) exit on a single atomic byte load.
+ *   - Zygote fds snapshot StreamParser before the write syscall and deliver
+ *     completed IsoReports synchronously before zygote64 can fork (0 race).
+ *   - If the write returns EINTR/error or a partial byte count, finish() rolls
+ *     back to the snapshot (replaying only the actually-sent prefix) so retries
+ *     never double-feed or corrupt `remaining`.
+ */
+struct WriteSession {
+    bool tracked = false;
+    size_t total_len = 0;
+    StreamParser saved_parser;
 
-    IsoReport pending[4];
-    size_t pending_cnt = 0;
+    void begin(int fd, const struct iovec *iov, size_t iovcnt) {
+        if (fd < 0 || !iov || iovcnt == 0) return;
+        if (__atomic_load_n(&g_comp_fd, __ATOMIC_ACQUIRE) < 0) return;
 
-    pthread_mutex_lock(&g_fd_mu);
-    uint8_t cls = (fd < kFdCacheSize) ? g_fd_class[fd] : kFdUnknown;
-    if (cls == kFdUnknown) {
-        bool is_z = probe_is_zygote_fd(fd);
-        cls = is_z ? kFdZygote : kFdIgnore;
-        if (fd < kFdCacheSize) g_fd_class[fd] = cls;
+        /* Lock-free fast path for cached non-zygote fds */
+        if (fd < kFdCacheSize) {
+            uint8_t cls = __atomic_load_n(&g_fd_class[fd], __ATOMIC_ACQUIRE);
+            if (cls == kFdIgnore) return;
+        }
+
+        size_t total = 0;
+        for (size_t i = 0; i < iovcnt; i++) {
+            if (iov[i].iov_base && iov[i].iov_len > 0) total += iov[i].iov_len;
+        }
+        if (total == 0) return;
+
+        IsoReport pending[4];
+        size_t pending_cnt = 0;
+
+        pthread_mutex_lock(&g_fd_mu);
+        uint8_t cls = (fd < kFdCacheSize)
+            ? __atomic_load_n(&g_fd_class[fd], __ATOMIC_RELAXED)
+            : kFdUnknown;
+        if (cls == kFdUnknown) {
+            bool is_z = probe_is_zygote_fd(fd);
+            cls = is_z ? kFdZygote : kFdIgnore;
+            if (fd < kFdCacheSize)
+                __atomic_store_n(&g_fd_class[fd], cls, __ATOMIC_RELEASE);
+        }
+        if (cls == kFdZygote) {
+            TrackedSlot *slot = find_or_alloc_slot_locked(fd);
+            saved_parser = slot->parser;
+            tracked = true;
+            total_len = total;
+            for (size_t i = 0; i < iovcnt; i++) {
+                if (!iov[i].iov_base || iov[i].iov_len == 0) continue;
+                slot->parser.feed(static_cast<const char *>(iov[i].iov_base), iov[i].iov_len,
+                                  [&](const IsoReport &rep) {
+                                      if (pending_cnt < 4) pending[pending_cnt++] = rep;
+                                  });
+            }
+        }
+        pthread_mutex_unlock(&g_fd_mu);
+
+        for (size_t i = 0; i < pending_cnt; i++) {
+            report_to_companion(pending[i]);
+        }
     }
-    if (cls == kFdZygote) {
+
+    void finish(int fd, const struct iovec *iov, size_t iovcnt, ssize_t rc) {
+        if (!tracked) return;
+        if (rc >= 0 && static_cast<size_t>(rc) == total_len) return;
+
+        /* EINTR, error, or partial write: roll back and replay only the sent prefix */
+        pthread_mutex_lock(&g_fd_mu);
         TrackedSlot *slot = find_or_alloc_slot_locked(fd);
-        slot->parser.feed(static_cast<const char *>(buf), len, [&](const IsoReport &rep) {
-            if (pending_cnt < 4) pending[pending_cnt++] = rep;
-        });
+        slot->parser = saved_parser;
+        if (rc > 0) {
+            size_t left = static_cast<size_t>(rc);
+            for (size_t i = 0; i < iovcnt && left > 0; i++) {
+                if (!iov[i].iov_base || iov[i].iov_len == 0) continue;
+                size_t take = iov[i].iov_len < left ? iov[i].iov_len : left;
+                slot->parser.feed(static_cast<const char *>(iov[i].iov_base), take,
+                                  [](const IsoReport &) {});
+                left -= take;
+            }
+        }
+        pthread_mutex_unlock(&g_fd_mu);
     }
-    pthread_mutex_unlock(&g_fd_mu);
-
-    /* Deliver outside g_fd_mu so other threads in system_server are never blocked */
-    for (size_t i = 0; i < pending_cnt; i++) {
-        report_to_companion(pending[i]);
-    }
-}
+};
 
 static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
     int rc = g_orig_connect(fd, addr, addrlen);
-    if (!g_in_hook && fd >= 0) {
-        g_in_hook = true;
-        if (addr && addr->sa_family == AF_UNIX &&
-            addrlen > offsetof(struct sockaddr_un, sun_path)) {
-            const auto *sun = reinterpret_cast<const struct sockaddr_un *>(addr);
-            size_t plen = static_cast<size_t>(addrlen - offsetof(struct sockaddr_un, sun_path));
-            bool is_z = is_zygote_sock_name(sun->sun_path, plen);
-            pthread_mutex_lock(&g_fd_mu);
-            drop_fd_locked(fd);
-            if (fd < kFdCacheSize) g_fd_class[fd] = is_z ? kFdZygote : kFdIgnore;
-            if (is_z) (void)find_or_alloc_slot_locked(fd);
-            pthread_mutex_unlock(&g_fd_mu);
-        }
-        g_in_hook = false;
+    ReentryGuard guard;
+    if (guard.entered && fd >= 0 && addr && addr->sa_family == AF_UNIX &&
+        addrlen > offsetof(struct sockaddr_un, sun_path)) {
+        const auto *sun = reinterpret_cast<const struct sockaddr_un *>(addr);
+        size_t plen = static_cast<size_t>(addrlen - offsetof(struct sockaddr_un, sun_path));
+        bool is_z = is_zygote_sock_name(sun->sun_path, plen);
+        pthread_mutex_lock(&g_fd_mu);
+        drop_fd_locked(fd);
+        if (fd < kFdCacheSize)
+            __atomic_store_n(&g_fd_class[fd], is_z ? kFdZygote : kFdIgnore, __ATOMIC_RELEASE);
+        if (is_z) (void)find_or_alloc_slot_locked(fd);
+        pthread_mutex_unlock(&g_fd_mu);
     }
     return rc;
 }
 
+static void on_fd_closing(int fd) {
+    if (fd < 0) return;
+    if (fd < kFdCacheSize &&
+        __atomic_load_n(&g_fd_class[fd], __ATOMIC_ACQUIRE) == kFdUnknown) {
+        return;
+    }
+    pthread_mutex_lock(&g_fd_mu);
+    drop_fd_locked(fd);
+    pthread_mutex_unlock(&g_fd_mu);
+}
+
 static int hook_close(int fd) {
-    if (!g_in_hook && fd >= 0) {
-        g_in_hook = true;
-        pthread_mutex_lock(&g_fd_mu);
-        drop_fd_locked(fd);
-        pthread_mutex_unlock(&g_fd_mu);
-        g_in_hook = false;
+    {
+        ReentryGuard guard;
+        if (guard.entered) on_fd_closing(fd);
     }
     return g_orig_close(fd);
 }
 
-static ssize_t hook_sendmsg(int fd, const struct msghdr *msg, int flags) {
-    if (!g_in_hook && msg && msg->msg_iov && msg->msg_iovlen > 0) {
-        g_in_hook = true;
-        for (size_t i = 0; i < static_cast<size_t>(msg->msg_iovlen); i++) {
-            inspect_bytes(fd, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len);
-        }
-        g_in_hook = false;
+static int hook_javacore_close(int fd) {
+    {
+        ReentryGuard guard;
+        if (guard.entered) on_fd_closing(fd);
     }
-    return g_orig_sendmsg(fd, msg, flags);
+    return g_orig_javacore_close(fd);
+}
+
+static ssize_t hook_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    ReentryGuard guard;
+    WriteSession sess;
+    if (guard.entered && msg && msg->msg_iov && msg->msg_iovlen > 0) {
+        sess.begin(fd, msg->msg_iov, static_cast<size_t>(msg->msg_iovlen));
+    }
+    ssize_t rc = g_orig_sendmsg(fd, msg, flags);
+    if (guard.entered && msg && msg->msg_iov && msg->msg_iovlen > 0) {
+        sess.finish(fd, msg->msg_iov, static_cast<size_t>(msg->msg_iovlen), rc);
+    }
+    return rc;
 }
 
 static ssize_t hook_send(int fd, const void *buf, size_t len, int flags) {
-    if (!g_in_hook) {
-        g_in_hook = true;
-        inspect_bytes(fd, buf, len);
-        g_in_hook = false;
-    }
-    return g_orig_send(fd, buf, len, flags);
+    ReentryGuard guard;
+    struct iovec iov{const_cast<void *>(buf), len};
+    WriteSession sess;
+    if (guard.entered) sess.begin(fd, &iov, 1);
+    ssize_t rc = g_orig_send(fd, buf, len, flags);
+    if (guard.entered) sess.finish(fd, &iov, 1, rc);
+    return rc;
 }
 
 static ssize_t hook_sendto(int fd, const void *buf, size_t len, int flags,
                            const struct sockaddr *dest, socklen_t addrlen) {
-    if (!g_in_hook) {
-        g_in_hook = true;
-        inspect_bytes(fd, buf, len);
-        g_in_hook = false;
-    }
-    return g_orig_sendto(fd, buf, len, flags, dest, addrlen);
+    ReentryGuard guard;
+    struct iovec iov{const_cast<void *>(buf), len};
+    WriteSession sess;
+    if (guard.entered) sess.begin(fd, &iov, 1);
+    ssize_t rc = g_orig_sendto(fd, buf, len, flags, dest, addrlen);
+    if (guard.entered) sess.finish(fd, &iov, 1, rc);
+    return rc;
 }
 
 static ssize_t hook_write(int fd, const void *buf, size_t len) {
-    if (!g_in_hook) {
-        g_in_hook = true;
-        inspect_bytes(fd, buf, len);
-        g_in_hook = false;
-    }
-    return g_orig_write(fd, buf, len);
+    ReentryGuard guard;
+    struct iovec iov{const_cast<void *>(buf), len};
+    WriteSession sess;
+    if (guard.entered) sess.begin(fd, &iov, 1);
+    ssize_t rc = g_orig_write(fd, buf, len);
+    if (guard.entered) sess.finish(fd, &iov, 1, rc);
+    return rc;
 }
 
 static ssize_t hook_writev(int fd, const struct iovec *iov, int iovcnt) {
-    if (!g_in_hook && iov && iovcnt > 0) {
-        g_in_hook = true;
-        for (int i = 0; i < iovcnt; i++) {
-            inspect_bytes(fd, iov[i].iov_base, iov[i].iov_len);
-        }
-        g_in_hook = false;
+    ReentryGuard guard;
+    WriteSession sess;
+    if (guard.entered && iov && iovcnt > 0) {
+        sess.begin(fd, iov, static_cast<size_t>(iovcnt));
     }
-    return g_orig_writev(fd, iov, iovcnt);
+    ssize_t rc = g_orig_writev(fd, iov, iovcnt);
+    if (guard.entered && iov && iovcnt > 0) {
+        sess.finish(fd, iov, static_cast<size_t>(iovcnt), rc);
+    }
+    return rc;
 }
 
-static bool find_runtime_dev_ino(dev_t *out_dev, ino_t *out_ino) {
+static bool find_lib_dev_ino(const char *suffix, dev_t *out_dev, ino_t *out_ino) {
     FILE *fp = std::fopen("/proc/self/maps", "re");
     if (!fp) return false;
     char line[512];
     bool found = false;
     while (std::fgets(line, sizeof(line), fp)) {
-        if (!std::strstr(line, "/libandroid_runtime.so")) continue;
+        if (!std::strstr(line, suffix)) continue;
         unsigned long maj = 0, min = 0;
         unsigned long long ino = 0;
         char perms[8] = {};
@@ -566,7 +676,7 @@ public:
         api_ = api;
     }
 
-    /* Regular apps: zero hooks, zero memory residue, immediate unload. */
+    /* Regular apps: zero hooks, zero PT_TLS, zero memory residue, immediate unload. */
     void preAppSpecialize(zygisk::AppSpecializeArgs *) override {
         api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
@@ -598,11 +708,15 @@ public:
 
         dev_t dev = 0;
         ino_t ino = 0;
-        if (!find_runtime_dev_ino(&dev, &ino)) {
+        if (!find_lib_dev_ino("/libandroid_runtime.so", &dev, &ino)) {
             int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
             if (cfd >= 0) close(cfd);
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
+        }
+
+        if (pthread_key_create(&g_in_hook_key, nullptr) == 0) {
+            g_in_hook_key_ready = true;
         }
 
         api_->pltHookRegister(dev, ino, "connect", reinterpret_cast<void *>(hook_connect),
@@ -619,6 +733,15 @@ public:
                               reinterpret_cast<void **>(&g_orig_write));
         api_->pltHookRegister(dev, ino, "writev", reinterpret_cast<void *>(hook_writev),
                               reinterpret_cast<void **>(&g_orig_writev));
+
+        /* Also hook close in libjavacore.so so Java LocalSocketImpl.close() drops cached fds */
+        dev_t jdev = 0;
+        ino_t jino = 0;
+        if (find_lib_dev_ino("/libjavacore.so", &jdev, &jino) && (jdev != dev || jino != ino)) {
+            api_->pltHookRegister(jdev, jino, "close", reinterpret_cast<void *>(hook_javacore_close),
+                                  reinterpret_cast<void **>(&g_orig_javacore_close));
+        }
+
         if (!api_->pltHookCommit() || (!g_orig_sendmsg && !g_orig_write && !g_orig_writev && !g_orig_send)) {
             int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
             if (cfd >= 0) close(cfd);
@@ -637,12 +760,20 @@ struct PkgEntry {
     uint32_t appid;
 };
 
+struct ReplayEntry {
+    uint32_t iso_uid;
+    uint32_t host_app;
+};
+
 static pthread_mutex_t g_pkg_mu = PTHREAD_MUTEX_INITIALIZER;
 static PkgEntry *g_pkg_table = nullptr;
 static size_t g_pkg_count = 0;
 static size_t g_pkg_cap = 0;
 static time_t g_pkg_mtime = 0;
 static off_t g_pkg_size = 0;
+
+static ReplayEntry g_replay[kReplayCacheMax];
+static size_t g_replay_next = 0;
 
 static void reload_packages_list_locked() {
     struct stat st{};
@@ -692,13 +823,23 @@ static uint32_t lookup_pkg_appid(const char *pkg) {
 }
 
 static uint32_t resolve_host_appid(const IsoReport &rep) {
-    /* 1. Prefer stat(app_data_dir).st_uid (unforgeable even if android:process is spoofed) */
+    /* 1. Unforgeable stat(app_data_dir).st_uid */
     if (rep.app_data_dir[0] == '/') {
         struct stat st{};
         if (stat(rep.app_data_dir, &st) == 0) {
             uint32_t app = static_cast<uint32_t>(st.st_uid) % kUserOffset;
             if (is_regular_appid(app)) return app;
         }
+    }
+
+    /* 2. Unforgeable AMS --package-name= (Android 11+, immune to android:process spoofing) */
+    if (rep.package_name[0] != '\0') {
+        uint32_t app = lookup_pkg_appid(rep.package_name);
+        if (is_regular_appid(app)) return app;
+    }
+
+    /* 3. Basename of app_data_dir (if stat failed before CE unlock) */
+    if (rep.app_data_dir[0] == '/') {
         char pkg[192];
         if (extract_pkg_from_data_dir(rep.app_data_dir, pkg, sizeof(pkg))) {
             uint32_t app = lookup_pkg_appid(pkg);
@@ -706,7 +847,7 @@ static uint32_t resolve_host_appid(const IsoReport &rep) {
         }
     }
 
-    /* 2. Fallback to nice_name prefix (handling _zygote suffix for app_zygote) */
+    /* 4. Last-resort fallback to nice_name prefix (handling _zygote suffix for app_zygote) */
     char pkg[192];
     bool is_cz = (rep.flags & kReportFlagChildZygote) != 0;
     if (extract_pkg_from_nice_name(rep.nice_name, is_cz, pkg, sizeof(pkg))) {
@@ -714,6 +855,28 @@ static uint32_t resolve_host_appid(const IsoReport &rep) {
         if (is_regular_appid(app)) return app;
     }
     return 0;
+}
+
+static bool raw_fgp_ctl(uint32_t cmd, uint64_t x3_val, uint32_t *res_out) {
+#if defined(__aarch64__)
+    register long x8 __asm__("x8") = __NR_getpriority;
+    register long x0 __asm__("x0") = 2L; /* PRIO_USER */
+    register long x1 __asm__("x1") = static_cast<long>(static_cast<uint64_t>(cmd));
+    register uint64_t x2 __asm__("x2") = kFgpCtlInMagic;
+    register uint64_t x3 __asm__("x3") = x3_val;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0), "+r"(x2)
+                     : "r"(x8), "r"(x1), "r"(x3)
+                     : "memory");
+    if ((x2 & kFgpCtlResMask) != kFgpCtlAckMagic) return false;
+    if (res_out) *res_out = static_cast<uint32_t>(x2 & 0xFFFFFFFFULL);
+    return true;
+#else
+    (void)cmd;
+    (void)x3_val;
+    (void)res_out;
+    return false;
+#endif
 }
 
 static bool push_iso_host_to_kernel(uint32_t iso_uid, uint32_t host_appid) {
@@ -725,23 +888,38 @@ static bool push_iso_host_to_kernel(uint32_t iso_uid, uint32_t host_appid) {
     uint32_t arg = kFgpIsoHostArgBase + (iso_appid - kMinIsoUid);
     uint32_t cmd = kFgpCtlMagic | (kFgpOpSetCallerMode << 16) | (arg & 0xFFFFU);
     uint64_t x3_val = (static_cast<uint64_t>(iso_user) << 16) | static_cast<uint64_t>(host_appid);
+    return raw_fgp_ctl(cmd, x3_val, nullptr);
+}
 
-#if defined(__aarch64__)
-    register long x8 __asm__("x8") = __NR_getpriority;
-    register long x0 __asm__("x0") = 2L; /* PRIO_USER */
-    register long x1 __asm__("x1") = static_cast<long>(static_cast<uint64_t>(cmd));
-    register uint64_t x2 __asm__("x2") = kFgpCtlInMagic;
-    register uint64_t x3 __asm__("x3") = x3_val;
-    __asm__ volatile("svc #0"
-                     : "+r"(x0), "+r"(x2)
-                     : "r"(x8), "r"(x1), "r"(x3)
-                     : "memory");
-    return (x2 & kFgpCtlResMask) == kFgpCtlAckMagic;
-#else
-    (void)cmd;
-    (void)x3_val;
-    return false;
-#endif
+static bool query_kernel_iso_count(uint32_t *out) {
+    uint32_t cmd = kFgpCtlMagic | (kFgpOpGetStatus << 16) | kFgpStatIsoCount;
+    return raw_fgp_ctl(cmd, 0, out);
+}
+
+static void record_replay_entry(uint32_t iso_uid, uint32_t host_app) {
+    size_t empty = kReplayCacheMax;
+    for (size_t i = 0; i < kReplayCacheMax; i++) {
+        if (g_replay[i].iso_uid == iso_uid && g_replay[i].host_app != 0) {
+            g_replay[i].host_app = host_app;
+            if (host_app == 0) g_replay[i].iso_uid = 0;
+            return;
+        }
+        if (g_replay[i].host_app == 0 && empty == kReplayCacheMax) empty = i;
+    }
+    if (host_app == 0) return;
+    size_t slot = (empty < kReplayCacheMax) ? empty : (g_replay_next++ % kReplayCacheMax);
+    g_replay[slot].iso_uid = iso_uid;
+    g_replay[slot].host_app = host_app;
+}
+
+static void replay_cached_entries_if_needed() {
+    uint32_t kcnt = 0;
+    if (!query_kernel_iso_count(&kcnt) || kcnt > 0) return;
+    for (size_t i = 0; i < kReplayCacheMax; i++) {
+        if (g_replay[i].host_app != 0) {
+            (void)push_iso_host_to_kernel(g_replay[i].iso_uid, g_replay[i].host_app);
+        }
+    }
 }
 
 static void fgp_companion_handler(int fd) {
@@ -771,12 +949,16 @@ static void fgp_companion_handler(int fd) {
 
         IsoReport rep{};
         if (read_all_timeout(fd, &rep, sizeof(rep), 500) != IoResult::kOk) break;
+        rep.package_name[sizeof(rep.package_name) - 1] = '\0';
         rep.app_data_dir[sizeof(rep.app_data_dir) - 1] = '\0';
         rep.nice_name[sizeof(rep.nice_name) - 1] = '\0';
 
         uint32_t iso_app = rep.iso_uid % kUserOffset;
         if (is_isolated_appid(iso_app)) {
             uint32_t host_app = resolve_host_appid(rep);
+            /* If ko was reloaded (WebUI) or loaded late, replay live cached mappings */
+            replay_cached_entries_if_needed();
+            record_replay_entry(rep.iso_uid, host_app);
             /* Always write (including 0) to clear any stale UID reuse entry */
             (void)push_iso_host_to_kernel(rep.iso_uid, host_app);
         }

@@ -50,11 +50,14 @@ stream_apps_tsv() {
 	_early="$1"
 
 	if [ "$_early" != "1" ] && command -v pm >/dev/null 2>&1; then
+		# Merge user-0 pm output with /data/system/packages.list so apps installed only
+		# in work profiles, dual apps, or Private Space are also visible and resolvable.
 		_pm_out="$({
 			pm list packages -U -s 2>/dev/null | sed 's/^/1	/'
 			pm list packages -U -3 2>/dev/null | sed 's/^/0	/'
+			[ -r /data/system/packages.list ] && sed 's/^/P	/' /data/system/packages.list 2>/dev/null
 		} | awk -F '\t' '
-			{
+			$1 == "1" || $1 == "0" {
 				is_sys = $1 + 0
 				line = $2
 				if (index(line, "package:") != 1) next
@@ -73,6 +76,23 @@ stream_apps_tsv() {
 						printf "%s\t%d\t%d\n", pkg, appid, is_sys
 					}
 				}
+				next
+			}
+			$1 == "P" {
+				n = split($2, f, /[[:space:]]+/)
+				if (n < 2) next
+				pkg = f[1]
+				appid = (f[2] + 0) % 100000
+				seinfo = (n >= 5) ? f[5] : ""
+				if (appid < 10000 || appid > 19999 || pkg == "" || (pkg in seen)) next
+				is_sys = 0
+				if (seinfo != "" && index(seinfo, "default:") != 1 && seinfo != "default") {
+					is_sys = 1
+				} else if (pkg ~ /^(com\.android\.|android\.|com\.google\.android\.(gms|gsf|webview|ext\.|providers\.|permissioncontroller|inputmethod|packageinstaller|setupwizard|apps\.nexuslauncher))/) {
+					is_sys = 1
+				}
+				seen[pkg] = 1
+				printf "%s\t%d\t%d\n", pkg, appid, is_sys
 			}
 		' | sort -t '	' -k1,1)"
 
