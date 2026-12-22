@@ -413,7 +413,7 @@
         if (col <= 0) continue;
         const slot = parseInt(v.slice(0, col), 10);
         const rest = v.slice(col + 1);
-        if (!Number.isFinite(slot) || slot < 1 || slot > 32) continue;
+        if (!Number.isFinite(slot) || slot < 1 || slot > 10000) continue;
         const p = ensureProfileSlot(profMap, slot);
         if (k === "prof_mode" && (rest === "blacklist" || rest === "allowlist" || rest === "all")) p.mode = rest;
         else if (k === "prof_sys") p.profSys = rest === "1";
@@ -431,7 +431,7 @@
         if (col <= 0) continue;
         const pkg = v.slice(0, col);
         const slot = parseInt(v.slice(col + 1), 10);
-        if (pkg && Number.isFinite(slot) && slot >= 1 && slot <= 32) {
+        if (pkg && Number.isFinite(slot) && slot >= 1 && slot <= 10000) {
           ensureProfileSlot(profMap, slot);
           cfg.bindings.set(pkg, slot);
         }
@@ -440,7 +440,7 @@
         if (col <= 0) continue;
         const u = parseInt(v.slice(0, col), 10);
         const slot = parseInt(v.slice(col + 1), 10);
-        if (Number.isFinite(u) && u >= 10000 && u <= 19999 && Number.isFinite(slot) && slot >= 1 && slot <= 32) {
+        if (Number.isFinite(u) && u >= 10000 && u <= 19999 && Number.isFinite(slot) && slot >= 1 && slot <= 10000) {
           ensureProfileSlot(profMap, slot);
           cfg.bind_uid.set(u, slot);
         }
@@ -488,7 +488,7 @@
     for (const u of Array.from(cfg.exempt_uid).sort((a, b) => a - b)) out.push(`exempt_uid=${u}`);
 
     for (const prof of (cfg.profiles || [])) {
-      if (prof.slot < 1 || prof.slot > 32) continue;
+      if (prof.slot < 1 || prof.slot > 10000) continue;
       out.push(`prof_mode=${prof.slot}:${prof.mode}`);
       out.push(`prof_sys=${prof.slot}:${prof.profSys ? 1 : 0}`);
       for (const p of Array.from(prof.hide_pkg || []).sort()) {
@@ -508,10 +508,10 @@
     }
     for (const [pkg, slot] of Array.from(cfg.bindings || []).sort((a, b) => a[0].localeCompare(b[0]))) {
       const s = sanitizePkg(pkg);
-      if (s && slot >= 1 && slot <= 32) out.push(`bind_pkg=${s}:${slot}`);
+      if (s && slot >= 1 && slot <= 10000) out.push(`bind_pkg=${s}:${slot}`);
     }
     for (const [u, slot] of Array.from(cfg.bind_uid || []).sort((a, b) => a[0] - b[0])) {
-      if (u >= 10000 && u <= 19999 && slot >= 1 && slot <= 32) out.push(`bind_uid=${u}:${slot}`);
+      if (u >= 10000 && u <= 19999 && slot >= 1 && slot <= 10000) out.push(`bind_uid=${u}:${slot}`);
     }
     return out.join("\n") + "\n";
   }
@@ -602,8 +602,8 @@
     box.innerHTML = `
       <div class="hma-summary-title">${lang === "zh" ? "HMA-OSS 配置已同步" : "HMA-OSS Rules Synced"}</div>
       <div>${lang === "zh"
-        ? `已解析 ${s.totalScopes} 个作用域应用（合并为 ${s.profileSlotsUsed}/${s.maxProfileSlots} 个内核策略槽），预设缓存：${s.hasLiveCache ? "已融合本机缓存" : "使用内置预设"}`
-        : `Resolved ${s.totalScopes} scoped apps (${s.profileSlotsUsed}/${s.maxProfileSlots} kernel slots); preset cache: ${s.hasLiveCache ? "live cache merged" : "built-in presets"}`
+        ? `已解析 ${s.totalScopes} 个作用域应用（合并为 ${s.profileSlotsUsed} 个独立内核策略槽），预设缓存：${s.hasLiveCache ? "已融合本机缓存" : "使用内置预设"}`
+        : `Resolved ${s.totalScopes} scoped apps (${s.profileSlotsUsed} dynamic kernel slots); preset cache: ${s.hasLiveCache ? "live cache merged" : "built-in presets"}`
       }</div>
       ${warnsHtml}
     `;

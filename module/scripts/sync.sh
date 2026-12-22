@@ -220,7 +220,7 @@ compile_and_apply() {
 	[ "$hide_cross_user" = "1" ] && flags=$((flags | 8))
 	[ "$require_seccomp" = "1" ] && flags=$((flags | 16))
 
-	# Resolve packages -> appIds for both global rules and per-caller profiles (1..32)
+	# Resolve packages -> appIds for both global rules and dynamic per-caller profiles (1..10000)
 	awk -F '\t' \
 		-v mode="$mode" \
 		-v caller_mode="$caller_mode" \
@@ -258,8 +258,9 @@ compile_and_apply() {
 				if (c > 0) {
 					s = substr(v, 1, c - 1) + 0
 					m = substr(v, c + 1)
-					if (s >= 1 && s <= 32) {
+					if (s >= 1 && s <= 10000) {
 						prof_used[s] = 1
+						if (s > max_slot) max_slot = s
 						prof_mode[s] = m
 					}
 				}
@@ -268,8 +269,9 @@ compile_and_apply() {
 				if (c > 0) {
 					s = substr(v, 1, c - 1) + 0
 					fl = substr(v, c + 1) + 0
-					if (s >= 1 && s <= 32) {
+					if (s >= 1 && s <= 10000) {
 						prof_used[s] = 1
+						if (s > max_slot) max_slot = s
 						prof_sys[s] = fl
 					}
 				}
@@ -278,9 +280,14 @@ compile_and_apply() {
 				if (c > 0) {
 					s = substr(v, 1, c - 1) + 0
 					p = substr(v, c + 1)
-					if (s >= 1 && s <= 32 && (p in pkg2uid)) {
+					if (s >= 1 && s <= 10000 && (p in pkg2uid)) {
+						u = pkg2uid[p]
 						prof_used[s] = 1
-						prof_hide[s SUBSEP pkg2uid[p]] = 1
+						if (s > max_slot) max_slot = s
+						if (!((s SUBSEP u) in prof_hide)) {
+							prof_hide[s SUBSEP u] = 1
+							prof_hide_list[s SUBSEP (++prof_hide_cnt[s])] = u
+						}
 					}
 				}
 			} else if (k == "prof_allow_pkg") {
@@ -288,9 +295,14 @@ compile_and_apply() {
 				if (c > 0) {
 					s = substr(v, 1, c - 1) + 0
 					p = substr(v, c + 1)
-					if (s >= 1 && s <= 32 && (p in pkg2uid)) {
+					if (s >= 1 && s <= 10000 && (p in pkg2uid)) {
+						u = pkg2uid[p]
 						prof_used[s] = 1
-						prof_allow[s SUBSEP pkg2uid[p]] = 1
+						if (s > max_slot) max_slot = s
+						if (!((s SUBSEP u) in prof_allow)) {
+							prof_allow[s SUBSEP u] = 1
+							prof_allow_list[s SUBSEP (++prof_allow_cnt[s])] = u
+						}
 					}
 				}
 			} else if (k == "prof_hide_uid") {
@@ -298,9 +310,13 @@ compile_and_apply() {
 				if (c > 0) {
 					s = substr(v, 1, c - 1) + 0
 					u = (substr(v, c + 1) + 0) % 100000
-					if (s >= 1 && s <= 32 && u >= 10000 && u <= 19999) {
+					if (s >= 1 && s <= 10000 && u >= 10000 && u <= 19999) {
 						prof_used[s] = 1
-						prof_hide[s SUBSEP u] = 1
+						if (s > max_slot) max_slot = s
+						if (!((s SUBSEP u) in prof_hide)) {
+							prof_hide[s SUBSEP u] = 1
+							prof_hide_list[s SUBSEP (++prof_hide_cnt[s])] = u
+						}
 					}
 				}
 			} else if (k == "prof_allow_uid") {
@@ -308,9 +324,13 @@ compile_and_apply() {
 				if (c > 0) {
 					s = substr(v, 1, c - 1) + 0
 					u = (substr(v, c + 1) + 0) % 100000
-					if (s >= 1 && s <= 32 && u >= 10000 && u <= 19999) {
+					if (s >= 1 && s <= 10000 && u >= 10000 && u <= 19999) {
 						prof_used[s] = 1
-						prof_allow[s SUBSEP u] = 1
+						if (s > max_slot) max_slot = s
+						if (!((s SUBSEP u) in prof_allow)) {
+							prof_allow[s SUBSEP u] = 1
+							prof_allow_list[s SUBSEP (++prof_allow_cnt[s])] = u
+						}
 					}
 				}
 			} else if (k == "bind_pkg") {
@@ -318,9 +338,14 @@ compile_and_apply() {
 				if (c > 0) {
 					p = substr(v, 1, c - 1)
 					s = substr(v, c + 1) + 0
-					if (s >= 1 && s <= 32 && (p in pkg2uid)) {
+					if (s >= 1 && s <= 10000 && (p in pkg2uid)) {
+						u = pkg2uid[p]
 						prof_used[s] = 1
-						bind_slot[s SUBSEP pkg2uid[p]] = 1
+						if (s > max_slot) max_slot = s
+						if (!((s SUBSEP u) in bind_slot)) {
+							bind_slot[s SUBSEP u] = 1
+							bind_list[s SUBSEP (++bind_cnt[s])] = u
+						}
 					}
 				}
 			} else if (k == "bind_uid") {
@@ -328,9 +353,13 @@ compile_and_apply() {
 				if (c > 0) {
 					u = (substr(v, 1, c - 1) + 0) % 100000
 					s = substr(v, c + 1) + 0
-					if (s >= 1 && s <= 32 && u >= 10000 && u <= 19999) {
+					if (s >= 1 && s <= 10000 && u >= 10000 && u <= 19999) {
 						prof_used[s] = 1
-						bind_slot[s SUBSEP u] = 1
+						if (s > max_slot) max_slot = s
+						if (!((s SUBSEP u) in bind_slot)) {
+							bind_slot[s SUBSEP u] = 1
+							bind_list[s SUBSEP (++bind_cnt[s])] = u
+						}
 					}
 				}
 			}
@@ -348,29 +377,31 @@ compile_and_apply() {
 			for (u in scope_uids) print "scope " u
 			for (u in exempt_uids) print "exempt " u
 
-			for (s = 1; s <= 32; s++) {
+			for (s = 1; s <= max_slot; s++) {
 				if (!(s in prof_used)) continue
 				pm = (s in prof_mode) ? prof_mode[s] : "blacklist"
 				print "profile " s
 				print "mode " pm
 				if (prof_sys[s] == 1) {
-					for (u in sys_uids) prof_allow[s SUBSEP u] = 1
+					for (u in sys_uids) {
+						if (!((s SUBSEP u) in prof_allow)) {
+							prof_allow[s SUBSEP u] = 1
+							prof_allow_list[s SUBSEP (++prof_allow_cnt[s])] = u
+						}
+					}
 				}
 				for (u in hide_uids) {
-					prof_hide[s SUBSEP u] = 1
+					if (!((s SUBSEP u) in prof_hide)) {
+						prof_hide[s SUBSEP u] = 1
+						prof_hide_list[s SUBSEP (++prof_hide_cnt[s])] = u
+					}
 				}
-				for (key in prof_allow) {
-					split(key, parts, SUBSEP)
-					if (parts[1] + 0 == s) print "allow " parts[2]
-				}
-				for (key in prof_hide) {
-					split(key, parts, SUBSEP)
-					if (parts[1] + 0 == s) print "hide " parts[2]
-				}
-				for (key in bind_slot) {
-					split(key, parts, SUBSEP)
-					if (parts[1] + 0 == s) print "bind " parts[2]
-				}
+				na = prof_allow_cnt[s] + 0
+				for (i = 1; i <= na; i++) print "allow " prof_allow_list[s SUBSEP i]
+				nh = prof_hide_cnt[s] + 0
+				for (i = 1; i <= nh; i++) print "hide " prof_hide_list[s SUBSEP i]
+				nb = bind_cnt[s] + 0
+				for (i = 1; i <= nb; i++) print "bind " bind_list[s SUBSEP i]
 			}
 			print "profile 0"
 		}

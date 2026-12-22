@@ -15,7 +15,7 @@
   "use strict";
 
   const HMA_PACKAGE_NAME = "org.frknkrc44.hma_oss";
-  const MAX_KERNEL_PROFILES = 32;
+  const MAX_KERNEL_PROFILES = 10000;
 
   const RISKY_PACKAGES = new Set([
     "com.google.android.gms",
@@ -558,7 +558,7 @@
       groups.splice(MAX_KERNEL_PROFILES - 1, groups.length - (MAX_KERNEL_PROFILES - 1), merged);
     }
 
-    const profiles = []; // [{ slot: 1..32, mode, profSys, hide_pkg: Set, allow_pkg: Set }]
+    const profiles = []; // [{ slot: 1..N, mode, profSys, hide_pkg: Set, allow_pkg: Set }]
     const bindings = new Map(); // callerPkg -> slot
 
     groups.forEach((g, idx) => {

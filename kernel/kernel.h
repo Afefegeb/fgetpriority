@@ -41,8 +41,10 @@
 #include <linux/ioprio.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/ptrace.h>
+#include <linux/rcupdate.h>
 #include <linux/resource.h>
 #include <linux/string.h>
 #include <linux/thread_info.h>
@@ -55,6 +57,7 @@
 #include <linux/uidgid.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 #ifndef __ro_after_init
 #define __ro_after_init

@@ -52,8 +52,10 @@ typedef unsigned long size_t;
 #define FGP_CTL_ACK_MAGIC        0xA5A5000000000000ULL
 #define FGP_CTL_NACK_MAGIC       0xDEAD000000000000ULL
 #define FGP_CTL_RES_MASK         0xFFFFFFFF00000000ULL
-#define FGP_PROTO_VERSION        3U
-#define FGP_MAX_PROFILES         32U
+#define FGP_PROTO_VERSION        4U
+#define FGP_MAX_PROFILES         APPID_COUNT
+#define FGP_WORD_BITS            64U
+#define FGP_MAX_TARGET_WORDS     (((APPID_COUNT + 1U) + FGP_WORD_BITS - 1U) / FGP_WORD_BITS)
 
 #define FGP_OP_PING              0x0U
 #define FGP_OP_GET_STATUS        0x1U
@@ -74,12 +76,14 @@ typedef unsigned long size_t;
 
 #define FGP_TX_BEGIN_ZERO        0U
 #define FGP_TX_BEGIN_CLONE       1U
+#define FGP_TX_PENDING           1U
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
 #define FGP_ISO_HOST_ARG_BASE    0x8000U
 
 #define FGP_STAT_PACKED          0x0000U
 #define FGP_STAT_ISO_COUNT       0x0001U
 #define FGP_STAT_ISO_QUERY       0x0002U
+#define FGP_STAT_PROFILE_COUNT   0x0003U
 #define FGP_STAT_HIDE_BASE       0x4000U
 #define FGP_STAT_ALLOW_BASE      0x8000U
 #define FGP_STAT_SCOPE_BASE      0xC000U
@@ -100,6 +104,7 @@ typedef unsigned long size_t;
 #define SYS_read                 63
 #define SYS_write                64
 #define SYS_exit_group           94
+#define SYS_nanosleep            101
 #define SYS_getpriority          141
 
 #define AT_FDCWD                 (-100)
@@ -188,6 +193,17 @@ static long raw_close(int fd)
 	return sys_call1(SYS_close, fd);
 }
 
+static void raw_sleep_ms(uint32_t ms)
+{
+	struct {
+		long tv_sec;
+		long tv_nsec;
+	} ts;
+	ts.tv_sec = (long)(ms / 1000U);
+	ts.tv_nsec = (long)((ms % 1000U) * 1000000U);
+	sys_call2(SYS_nanosleep, (long)&ts, 0);
+}
+
 static void __attribute__((noreturn)) raw_exit(int code)
 {
 	sys_call1(SYS_exit_group, code);
@@ -221,6 +237,7 @@ extern long raw_open_ro(const char *path);
 extern long raw_read(int fd, void *buf, size_t len);
 extern long raw_write(int fd, const void *buf, size_t len);
 extern long raw_close(int fd);
+extern void raw_sleep_ms(uint32_t ms);
 
 #endif /* FGPCTL_HOST_TEST */
 
@@ -327,6 +344,22 @@ static int send_ctl(uint32_t op, uint32_t arg, uint32_t slot)
 	return send_ctl_val(op, arg, slot, NULL);
 }
 
+static int begin_tx(uint32_t kind, uint32_t req_slots, uint32_t req_words)
+{
+	uint32_t x3 = ((req_words & 0xFFFFU) << 16) | (req_slots & 0xFFFFU);
+	for (uint32_t tries = 0; tries < 100U; tries++) {
+		uint32_t res = 0;
+		if (!send_ctl_val(FGP_OP_TX_BEGIN, kind, x3, &res))
+			return 0;
+		if (res == 0U)
+			return 1;
+		if (res != FGP_TX_PENDING)
+			return 0;
+		raw_sleep_ms(2U);
+	}
+	return 0;
+}
+
 static int parse_mode(const char *s, uint32_t *out)
 {
 	if (c_strcmp(s, "blacklist") == 0 || c_strcmp(s, "0") == 0) {
@@ -400,7 +433,7 @@ static int list_op_exec(const char *list_name, const char *action, const char *a
 			return 0;
 		}
 
-		if (atomic_wrap && !send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+		if (atomic_wrap && !begin_tx(FGP_TX_BEGIN_CLONE, slot, 0))
 			return 1;
 		if (!send_ctl(op, (subop << 14) | idx, slot))
 			return 1;
@@ -434,7 +467,7 @@ static int list_op_exec(const char *list_name, const char *action, const char *a
 		return 0;
 	}
 
-	if (atomic_wrap && !send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+	if (atomic_wrap && !begin_tx(FGP_TX_BEGIN_CLONE, slot, 0))
 		return 1;
 
 	int ok = 0;
@@ -458,7 +491,108 @@ static int list_op_exec(const char *list_name, const char *action, const char *a
 	return 0;
 }
 
-static int apply_line(char *line, uint32_t *cur_slot)
+static void prescan_line(char *line, uint32_t *max_slot, uint64_t *seen_targets, uint32_t *distinct_targets)
+{
+	while (*line == ' ' || *line == '\t' || *line == '\r')
+		line++;
+	if (*line == '\0' || *line == '#')
+		return;
+
+	char *key = line;
+	char *val = NULL;
+	char *p = line;
+	while (*p) {
+		if (*p == ' ' || *p == '\t' || *p == '=') {
+			*p = '\0';
+			p++;
+			while (*p == ' ' || *p == '\t' || *p == '=')
+				p++;
+			val = p;
+			break;
+		}
+		p++;
+	}
+	if (!val || !*val)
+		return;
+	size_t n = c_strlen(val);
+	while (n > 0 && (val[n - 1] == ' ' || val[n - 1] == '\t' || val[n - 1] == '\r'))
+		val[--n] = '\0';
+	if (!*val)
+		return;
+
+	uint32_t num = 0;
+	if (c_strcmp(key, "profile") == 0) {
+		if (parse_u32(val, &num) == 0 && num <= FGP_MAX_PROFILES && num > *max_slot)
+			*max_slot = num;
+	} else if (c_strcmp(key, "hide") == 0 || c_strcmp(key, "allow") == 0) {
+		if (parse_u32(val, &num) == 0 && normalize_appid(num, &num) == 0) {
+			uint32_t idx = num - MIN_APP_PROCESS_UID;
+			uint64_t bit = 1ULL << (idx & 63U);
+			if ((seen_targets[idx >> 6] & bit) == 0ULL) {
+				seen_targets[idx >> 6] |= bit;
+				(*distinct_targets)++;
+			}
+		}
+	}
+}
+
+static int prescan_apply_file(const char *path, uint32_t *max_slot_out, uint32_t *req_words_out)
+{
+	long fd = raw_open_ro(path);
+	if (fd < 0)
+		return -1;
+
+	uint64_t seen_targets[FGP_MAX_TARGET_WORDS];
+	memset(seen_targets, 0, sizeof(seen_targets));
+	uint32_t max_slot = 0;
+	uint32_t distinct_targets = 0;
+
+	char rbuf[4096];
+	char lbuf[256];
+	size_t llen = 0;
+	int rc = 0;
+
+	for (;;) {
+		long n = raw_read((int)fd, rbuf, sizeof(rbuf));
+		if (n < 0) {
+			rc = -1;
+			break;
+		}
+		if (n == 0) {
+			if (llen > 0) {
+				lbuf[llen] = '\0';
+				prescan_line(lbuf, &max_slot, seen_targets, &distinct_targets);
+			}
+			break;
+		}
+		for (long i = 0; i < n; i++) {
+			char c = rbuf[i];
+			if (c == '\n') {
+				lbuf[llen] = '\0';
+				prescan_line(lbuf, &max_slot, seen_targets, &distinct_targets);
+				llen = 0;
+			} else if (llen + 1 < sizeof(lbuf)) {
+				lbuf[llen++] = c;
+			}
+		}
+	}
+
+	raw_close((int)fd);
+	if (rc != 0)
+		return -1;
+
+	uint32_t words = (distinct_targets + 1U + 63U) / 64U;
+	if (words < 1U)
+		words = 1U;
+	if (words > FGP_MAX_TARGET_WORDS)
+		words = FGP_MAX_TARGET_WORDS;
+
+	*max_slot_out = max_slot;
+	*req_words_out = words;
+	return 0;
+}
+
+static int apply_line(char *line, uint32_t *cur_slot, uint32_t req_slots, uint32_t req_words)
 {
 	while (*line == ' ' || *line == '\t' || *line == '\r')
 		line++;
@@ -488,7 +622,7 @@ static int apply_line(char *line, uint32_t *cur_slot)
 	/* reset inside apply just resets the shadow buffer cleanly */
 	if (c_strcmp(key, "reset") == 0) {
 		*cur_slot = 0;
-		return send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_ZERO, 0) ? 0 : 1;
+		return begin_tx(FGP_TX_BEGIN_ZERO, req_slots, req_words) ? 0 : 1;
 	}
 	if (c_strcmp(key, "hide_clear") == 0)
 		return send_ctl(FGP_OP_HIDE_CLEAR, 0, *cur_slot) ? 0 : 1;
@@ -550,13 +684,20 @@ static int cmd_apply(const char *path)
 		return 1;
 	}
 
+	uint32_t req_slots = 0;
+	uint32_t req_words = 1U;
+	if (prescan_apply_file(path, &req_slots, &req_words) != 0) {
+		err_str("failed to open config file\n");
+		return 1;
+	}
+
 	long fd = raw_open_ro(path);
 	if (fd < 0) {
 		err_str("failed to open config file\n");
 		return 1;
 	}
 
-	if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_ZERO, 0)) {
+	if (!begin_tx(FGP_TX_BEGIN_ZERO, req_slots, req_words)) {
 		raw_close((int)fd);
 		err_str("failed to begin shadow transaction\n");
 		return 1;
@@ -577,7 +718,7 @@ static int cmd_apply(const char *path)
 		if (n == 0) {
 			if (llen > 0) {
 				lbuf[llen] = '\0';
-				if (apply_line(lbuf, &cur_slot) != 0)
+				if (apply_line(lbuf, &cur_slot, req_slots, req_words) != 0)
 					rc = 1;
 			}
 			break;
@@ -586,7 +727,7 @@ static int cmd_apply(const char *path)
 			char c = rbuf[i];
 			if (c == '\n') {
 				lbuf[llen] = '\0';
-				if (apply_line(lbuf, &cur_slot) != 0)
+				if (apply_line(lbuf, &cur_slot, req_slots, req_words) != 0)
 					rc = 1;
 				llen = 0;
 			} else if (llen + 1 < sizeof(lbuf)) {
@@ -622,7 +763,8 @@ static int cmd_status(void)
 	uint32_t mode = (packed >> 2) & 0x3U;
 	uint32_t cmode = (packed >> 4) & 0x1U;
 	uint32_t flags = (packed >> 8) & 0x1FU;
-	uint32_t active_profiles = (packed >> 16) & 0x3FU;
+	uint32_t active_profiles = (packed >> 16) & 0xFFU;
+	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_PROFILE_COUNT, 0, &active_profiles);
 
 	const char *backend = "unknown";
 	if (btype == 1U)
@@ -743,7 +885,7 @@ int fgpctl_main(int argc, char **argv)
 		uint32_t m = 0;
 		if (parse_mode(argv[2], &m) != 0)
 			return 2;
-		if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+		if (!begin_tx(FGP_TX_BEGIN_CLONE, 0, 0))
 			return 1;
 		if (!send_ctl(FGP_OP_SET_MODE, m, 0))
 			return 1;
@@ -753,7 +895,7 @@ int fgpctl_main(int argc, char **argv)
 		uint32_t cm = 0;
 		if (parse_caller_mode(argv[2], &cm) != 0)
 			return 2;
-		if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+		if (!begin_tx(FGP_TX_BEGIN_CLONE, 0, 0))
 			return 1;
 		if (!send_ctl(FGP_OP_SET_CALLER_MODE, cm, 0))
 			return 1;
@@ -763,16 +905,16 @@ int fgpctl_main(int argc, char **argv)
 		uint32_t fl = 0;
 		if (parse_u32(argv[2], &fl) != 0)
 			return 2;
-		if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
+		if (!begin_tx(FGP_TX_BEGIN_CLONE, 0, 0))
 			return 1;
 		if (!send_ctl(FGP_OP_SET_FLAGS, fl, 0))
 			return 1;
 		return send_ctl(FGP_OP_TX_COMMIT, 0, 0) ? 0 : 1;
 	}
 	if (c_strcmp(cmd, "bind") == 0 && argc >= 3) {
-		if (!send_ctl(FGP_OP_TX_BEGIN, FGP_TX_BEGIN_CLONE, 0))
-			return 1;
 		if (c_strcmp(argv[2], "clear") == 0) {
+			if (!begin_tx(FGP_TX_BEGIN_CLONE, 0, 0))
+				return 1;
 			if (!send_ctl(FGP_OP_SET_CALLER_MODE, FGP_BIND_CLEAR_ALL, 0))
 				return 1;
 			return send_ctl(FGP_OP_TX_COMMIT, 0, 0) ? 0 : 1;
@@ -781,6 +923,8 @@ int fgpctl_main(int argc, char **argv)
 		if (argc < 4 || parse_u32(argv[2], &appid) != 0 || normalize_appid(appid, &appid) != 0 ||
 		    parse_u32(argv[3], &slot) != 0 || slot > FGP_MAX_PROFILES)
 			return 2;
+		if (!begin_tx(FGP_TX_BEGIN_CLONE, slot, 0))
+			return 1;
 		if (!send_ctl(FGP_OP_SET_CALLER_MODE, appid, slot))
 			return 1;
 		return send_ctl(FGP_OP_TX_COMMIT, 0, 0) ? 0 : 1;

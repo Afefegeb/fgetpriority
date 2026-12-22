@@ -343,6 +343,8 @@ static void __exit fgetpriority_exit(void)
 	}
 
 	getpriority_kp_exit();
+	synchronize_rcu();
+	fgp_state_cleanup();
 	pr_info("exit: ignore rmmod dmesg splat. #notabug\n");
 	pr_info("exit: Goodbye!\n");
 	return;

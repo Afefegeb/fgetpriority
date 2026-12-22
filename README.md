@@ -10,7 +10,7 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
   - **Blacklist Mode (Default / Recommended)**: hides only explicitly selected applications while keeping all other UIDs untouched.
   - **Whitelist Mode**: hides third-party applications except preinstalled system apps (optional) and explicitly allowed applications.
   - **Hide All Mode**: legacy full `[10000, 19999]` hiding for non-self targets.
-  - Supports up to 32 deduplicated per-caller policy slots (`O(1)` lock-free lookup) so different callers can use independent blacklist or whitelist rules.
+  - Supports dynamic unlimited per-caller policy slots (`O(1)` lock-free 2D-compacted bitmap lookup) so every caller can use independent blacklist or whitelist rules with minimal memory overhead.
 - **Consistency & Safe Defaults**:
   - **SDK Sandbox Exact Host Attribution (`20000..29999`, enabled by default)**: maps SDK sandbox callers directly to their host app (`host_app = appId - 10000`), inheriting the host's exact profile slot / exemption while always allowing queries to the host itself.
   - **Isolated Process Host Attribution (`90000..99999`, experimental · off by default)**: combines a multi-user-safe lock-free kernel host table (with `app_zygote` live-parent inheritance and fail-safe pass-through for unmapped callers) and a minimal `system_server`-only Zygisk bridge (`zygisk/arm64-v8a.so`) that passively inspects Zygote launch arguments before fork—zero hooks/Seccomp in target apps (immediate `DLCLOSE` on regular apps) and compatible even with strict Zygisk `Enforce DenyList`. Create `/data/adb/fgetpriority/disable_zygisk` to disable the bridge if unused.

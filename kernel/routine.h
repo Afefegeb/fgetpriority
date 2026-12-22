@@ -52,9 +52,11 @@
 #define AID_USER_OFFSET          100000U
 #define MAX_ANDROID_USER_ID      2000U
 
-#define FGP_MAX_PROFILES         32U
-#define FGP_CALLER_EFF_PASS      0xFFU
-#define FGP_BM_WORDS             BITS_TO_LONGS(APPID_COUNT)
+#define FGP_MAX_PROFILES         APPID_COUNT
+#define FGP_CALLER_EFF_PASS      0xFFFFU
+#define FGP_WORD_BITS            64U
+#define FGP_MAX_TARGET_WORDS     (((APPID_COUNT + 1U) + FGP_WORD_BITS - 1U) / FGP_WORD_BITS)
+#define FGP_DEFAULT_TARGET_WORDS 16U
 
 /* Hook backend identifier */
 #define FGP_BACKEND_NONE         0U
@@ -90,7 +92,8 @@
  *   x1 = FGP_CTL_MAGIC (0xF6900000) | (op << 16) | arg
  *   x2 (in)  = FGP_CTL_IN_MAGIC (0x5A5A0000)
  *   x2 (out) = FGP_CTL_ACK_MAGIC | result32 (on success), or FGP_CTL_NACK_MAGIC
- *   x3 (in)  = explicit profile slot (0 = global, 1..32 = per-caller profile)
+ *   x3 (in)  = explicit profile slot (0 = global, 1..10000 = per-caller profile),
+ *              or packed ((req_words << 16) | req_slots) for FGP_OP_TX_BEGIN
  */
 #define FGP_CTL_MAGIC            0xF6900000U
 #define FGP_CTL_MAGIC_MASK       0xFFF00000U
@@ -98,7 +101,7 @@
 #define FGP_CTL_ACK_MAGIC        0xA5A5000000000000ULL
 #define FGP_CTL_NACK_MAGIC       0xDEAD000000000000ULL
 #define FGP_CTL_RES_MASK         0xFFFFFFFF00000000ULL
-#define FGP_PROTO_VERSION        3U
+#define FGP_PROTO_VERSION        4U
 
 #define FGP_OP_PING              0x0U
 #define FGP_OP_GET_STATUS        0x1U /* Pure read-only on active buffer */
@@ -119,6 +122,7 @@
 
 #define FGP_TX_BEGIN_ZERO        0U
 #define FGP_TX_BEGIN_CLONE       1U
+#define FGP_TX_PENDING           1U /* Returned in ACK res when async resize is in progress */
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
 /*
  * Isolated host attribution via FGP_OP_SET_CALLER_MODE (outside TX):
@@ -132,6 +136,7 @@
 #define FGP_STAT_PACKED          0x0000U /* Packed status word in low 32 bits of x2 */
 #define FGP_STAT_ISO_COUNT       0x0001U /* Count of mapped isolated entries */
 #define FGP_STAT_ISO_QUERY       0x0002U /* Query host_appid for x3=full iso_uid */
+#define FGP_STAT_PROFILE_COUNT   0x0003U /* Exact count of active bound profiles (0..10000) */
 #define FGP_STAT_HIDE_BASE       0x4000U /* + (appId - 10000) */
 #define FGP_STAT_ALLOW_BASE      0x8000U /* + (appId - 10000) */
 #define FGP_STAT_SCOPE_BASE      0xC000U /* + (appId - 10000) */
@@ -154,55 +159,165 @@
 #endif
 
 /*
- * Interleave hidden & allow words for each 64-appId block and place words[]
- * at offset 0 of a 64-byte-aligned fgp_profile so every 16-byte {hidden, allow}
- * pair is strictly contained within a single 64-byte cache line.
+ * Interleave 64-bit hidden & allow masks for each 64-target block.
+ * Because sizeof(struct fgp_bm_word) == 16 and allocations are >=16B aligned
+ * (64 % 16 == 0), every {hidden, allow} pair is mathematically guaranteed to
+ * lie strictly inside a single 64-byte cache line for any stride_words.
  */
 struct fgp_bm_word {
-	unsigned long hidden;
-	unsigned long allow;
+	u64 hidden;
+	u64 allow;
 } __aligned(16);
 
-struct fgp_profile {
-	struct fgp_bm_word words[FGP_BM_WORDS];
-	u8 mode;
-} __aligned(64);
+/* Static zero fallback so boot-time & RESET_COMMIT require zero heap memory */
+static struct fgp_bm_word fgp_zero_word[1] __aligned(64);
+static u8 fgp_zero_mode[1];
 
 struct fgp_state {
 	u32 caller_mode;
 	u32 flags;
-	u32 profile_active_mask;
-	u32 pad;
-	/* slot 0 = global policy, slots 1..FGP_MAX_PROFILES = per-caller profiles */
-	struct fgp_profile slots[FGP_MAX_PROFILES + 1U];
+	u32 active_profiles;
+	u32 num_slots;        /* Highest valid slot index (0..FGP_MAX_PROFILES) */
+	u32 stride_words;     /* 64-bit word count per slot (0 = static zero fallback) */
+	u32 next_target;      /* Next compact target index to assign (1..stride_words*64) */
+	u32 words_cap;        /* Allocated fgp_bm_word count in words[] (0 = static fallback) */
+	u32 slots_cap;        /* Allocated byte count in slot_mode[] (0 = static fallback) */
+	struct fgp_bm_word *words; /* Contiguous (num_slots + 1) * stride_words, or fgp_zero_word */
+	u8 *slot_mode;             /* Contiguous (num_slots + 1) bytes, or fgp_zero_mode */
+	/* Dense target remapping: (appId - 10000) -> compact index (0 = unmapped) */
+	u16 target_map[APPID_COUNT];
 	DECLARE_BITMAP(caller_scope_appids, APPID_COUNT);
 	DECLARE_BITMAP(caller_exempt_appids, APPID_COUNT);
-	u8 caller_profile[APPID_COUNT];
+	u16 caller_profile[APPID_COUNT];
 	/*
-	 * Precomputed single-byte effective caller table rebuilt on TX_COMMIT:
-	 *   FGP_CALLER_EFF_PASS (0xFF) = exempt or out-of-scope (pass-through)
-	 *   0                          = filtered via global slot 0
-	 *   1..FGP_MAX_PROFILES        = filtered via bound per-caller profile slot
-	 * Reduces caller policy lookup from 3 scattered tables to 1 single byte load.
+	 * Precomputed single-u16 effective caller table rebuilt on TX_COMMIT:
+	 *   FGP_CALLER_EFF_PASS (0xFFFF) = exempt or out-of-scope (pass-through)
+	 *   0                            = filtered via global slot 0
+	 *   1..num_slots                 = filtered via bound per-caller profile slot
 	 */
-	u8 caller_eff[APPID_COUNT];
+	u16 caller_eff[APPID_COUNT];
 };
 
 static u32 fgp_backend_type = FGP_BACKEND_NONE;
 
 /*
  * Double-buffered configuration state.
- * Starts in safe pass-through (BLACKLIST with empty hidden set, caller_eff[]=0)
+ * Starts in safe pass-through (BLACKLIST with static zero fallback, caller_eff[]=0)
  * so there is never a boot-time hide-all window before service.sh commits.
  */
 static struct fgp_state fgp_states[2] = {
 	[0] = {
 		.caller_mode = FGP_CALLER_ALL,
 		.flags = FGP_DEFAULT_FLAGS,
+		.words = fgp_zero_word,
+		.slot_mode = fgp_zero_mode,
+	},
+	[1] = {
+		.caller_mode = FGP_CALLER_ALL,
+		.flags = FGP_DEFAULT_FLAGS,
+		.words = fgp_zero_word,
+		.slot_mode = fgp_zero_mode,
 	},
 };
 static u32 fgp_active_idx = 0U;
 static DEFINE_SPINLOCK(fgp_ctl_lock);
+static DECLARE_BITMAP(fgp_seen_slots, FGP_MAX_PROFILES + 1U);
+
+/* Async shadow buffer resize state (runs in sleepable workqueue context) */
+static bool fgp_alloc_busy = false;
+static u32 fgp_alloc_buf_idx = 0U;
+static u32 fgp_alloc_need_words = 0U;
+static u32 fgp_alloc_need_slots = 0U;
+static int fgp_alloc_last_err = 0;
+
+static void fgp_alloc_worker(struct work_struct *work)
+{
+	u32 buf_idx, need_words, need_slots;
+	u32 cur_words_cap, cur_slots_cap;
+	struct fgp_bm_word *new_words = NULL, *old_words = NULL;
+	u8 *new_modes = NULL, *old_modes = NULL;
+	int err = 0;
+
+	(void)work;
+
+	spin_lock(&fgp_ctl_lock);
+	if (!fgp_alloc_busy) {
+		spin_unlock(&fgp_ctl_lock);
+		return;
+	}
+	buf_idx = fgp_alloc_buf_idx & 1U;
+	need_words = fgp_alloc_need_words;
+	need_slots = fgp_alloc_need_slots;
+	cur_words_cap = fgp_states[buf_idx].words_cap;
+	cur_slots_cap = fgp_states[buf_idx].slots_cap;
+	spin_unlock(&fgp_ctl_lock);
+
+	if (need_words > cur_words_cap) {
+		new_words = kvzalloc((size_t)need_words * sizeof(struct fgp_bm_word), GFP_KERNEL);
+		if (!new_words)
+			err = -ENOMEM;
+	}
+	if (!err && need_slots > cur_slots_cap) {
+		new_modes = kvzalloc((size_t)need_slots, GFP_KERNEL);
+		if (!new_modes)
+			err = -ENOMEM;
+	}
+
+	if (!err && (new_words || new_modes))
+		synchronize_rcu();
+
+	spin_lock(&fgp_ctl_lock);
+	if (!err && buf_idx != (fgp_active_idx & 1U)) {
+		struct fgp_state *st = &fgp_states[buf_idx];
+		if (new_words) {
+			if (st->words_cap > 0U)
+				old_words = st->words;
+			st->words = new_words;
+			st->words_cap = need_words;
+			new_words = NULL;
+		}
+		if (new_modes) {
+			if (st->slots_cap > 0U)
+				old_modes = st->slot_mode;
+			st->slot_mode = new_modes;
+			st->slots_cap = need_slots;
+			new_modes = NULL;
+		}
+		fgp_alloc_last_err = 0;
+	} else {
+		fgp_alloc_last_err = err ? err : -EBUSY;
+	}
+	fgp_alloc_busy = false;
+	spin_unlock(&fgp_ctl_lock);
+
+	kvfree(old_words);
+	kvfree(old_modes);
+	kvfree(new_words);
+	kvfree(new_modes);
+}
+
+static DECLARE_WORK(fgp_alloc_work, fgp_alloc_worker);
+
+static inline void fgp_state_cleanup(void)
+{
+	u32 i;
+
+	cancel_work_sync(&fgp_alloc_work);
+	for (i = 0U; i < 2U; i++) {
+		if (fgp_states[i].words_cap > 0U) {
+			kvfree(fgp_states[i].words);
+			fgp_states[i].words = fgp_zero_word;
+			fgp_states[i].words_cap = 0U;
+		}
+		if (fgp_states[i].slots_cap > 0U) {
+			kvfree(fgp_states[i].slot_mode);
+			fgp_states[i].slot_mode = fgp_zero_mode;
+			fgp_states[i].slots_cap = 0U;
+		}
+		fgp_states[i].num_slots = 0U;
+		fgp_states[i].stride_words = 0U;
+	}
+}
 
 /*
  * Lock-free runtime mapping from isolated caller -> host appId (10000..19999
@@ -335,85 +450,120 @@ static __always_inline bool fgp_is_priority_syscall(void)
 	       nr == __NR_ioprio_get;
 }
 
-static u32 fgp_popcount32(u32 v)
+static __always_inline u32 fgp_bm_word_idx(u32 compact_idx)
 {
-	u32 c = 0;
-	while (v) {
-		v &= v - 1U;
-		c++;
-	}
-	return c;
+	return compact_idx >> 6;
 }
 
-static __always_inline u32 fgp_bm_word_idx(u32 idx)
+static __always_inline u64 fgp_bm_bit_mask(u32 compact_idx)
 {
-	return idx / BITS_PER_LONG;
+	return 1ULL << (compact_idx & 63U);
 }
 
-static __always_inline unsigned long fgp_bm_bit_mask(u32 idx)
+static inline u32 fgp_target_get_or_alloc(struct fgp_state *st, u32 idx)
 {
-	return 1UL << (idx % BITS_PER_LONG);
+	u32 c_t = (u32)st->target_map[idx];
+	u32 max_targets;
+
+	if (c_t != 0U)
+		return c_t;
+	max_targets = st->stride_words * FGP_WORD_BITS;
+	if (st->next_target >= max_targets)
+		return 0U;
+	c_t = st->next_target++;
+	st->target_map[idx] = (u16)c_t;
+	return c_t;
 }
 
-static inline void fgp_slot_set_hidden(struct fgp_profile *p, u32 idx)
+static inline bool fgp_slot_set_hidden(struct fgp_state *st, u32 slot, u32 idx)
 {
-	p->words[fgp_bm_word_idx(idx)].hidden |= fgp_bm_bit_mask(idx);
+	u32 c_t = fgp_target_get_or_alloc(st, idx);
+	if (c_t == 0U)
+		return false;
+	st->words[slot * st->stride_words + fgp_bm_word_idx(c_t)].hidden |= fgp_bm_bit_mask(c_t);
+	return true;
 }
 
-static inline void fgp_slot_clear_hidden(struct fgp_profile *p, u32 idx)
+static inline void fgp_slot_clear_hidden(struct fgp_state *st, u32 slot, u32 idx)
 {
-	p->words[fgp_bm_word_idx(idx)].hidden &= ~fgp_bm_bit_mask(idx);
+	u32 c_t = (u32)st->target_map[idx];
+	if (c_t == 0U || st->stride_words == 0U)
+		return;
+	st->words[slot * st->stride_words + fgp_bm_word_idx(c_t)].hidden &= ~fgp_bm_bit_mask(c_t);
 }
 
-static inline bool fgp_slot_test_hidden(const struct fgp_profile *p, u32 idx)
+static inline bool fgp_slot_test_hidden(const struct fgp_state *st, u32 slot, u32 idx)
 {
-	return !!(p->words[fgp_bm_word_idx(idx)].hidden & fgp_bm_bit_mask(idx));
+	u32 c_t = (u32)st->target_map[idx];
+	if (c_t == 0U || st->stride_words == 0U)
+		return false;
+	return !!(st->words[slot * st->stride_words + fgp_bm_word_idx(c_t)].hidden & fgp_bm_bit_mask(c_t));
 }
 
-static inline void fgp_slot_zero_hidden(struct fgp_profile *p)
+static inline void fgp_slot_zero_hidden(struct fgp_state *st, u32 slot)
 {
 	u32 i;
-	for (i = 0; i < FGP_BM_WORDS; i++)
-		p->words[i].hidden = 0UL;
+	struct fgp_bm_word *base = &st->words[slot * st->stride_words];
+	for (i = 0; i < st->stride_words; i++)
+		base[i].hidden = 0ULL;
 }
 
-static inline void fgp_slot_set_allow(struct fgp_profile *p, u32 idx)
+static inline bool fgp_slot_set_allow(struct fgp_state *st, u32 slot, u32 idx)
 {
-	p->words[fgp_bm_word_idx(idx)].allow |= fgp_bm_bit_mask(idx);
+	u32 c_t = fgp_target_get_or_alloc(st, idx);
+	if (c_t == 0U)
+		return false;
+	st->words[slot * st->stride_words + fgp_bm_word_idx(c_t)].allow |= fgp_bm_bit_mask(c_t);
+	return true;
 }
 
-static inline void fgp_slot_clear_allow(struct fgp_profile *p, u32 idx)
+static inline void fgp_slot_clear_allow(struct fgp_state *st, u32 slot, u32 idx)
 {
-	p->words[fgp_bm_word_idx(idx)].allow &= ~fgp_bm_bit_mask(idx);
+	u32 c_t = (u32)st->target_map[idx];
+	if (c_t == 0U || st->stride_words == 0U)
+		return;
+	st->words[slot * st->stride_words + fgp_bm_word_idx(c_t)].allow &= ~fgp_bm_bit_mask(c_t);
 }
 
-static inline bool fgp_slot_test_allow(const struct fgp_profile *p, u32 idx)
+static inline bool fgp_slot_test_allow(const struct fgp_state *st, u32 slot, u32 idx)
 {
-	return !!(p->words[fgp_bm_word_idx(idx)].allow & fgp_bm_bit_mask(idx));
+	u32 c_t = (u32)st->target_map[idx];
+	if (c_t == 0U || st->stride_words == 0U)
+		return false;
+	return !!(st->words[slot * st->stride_words + fgp_bm_word_idx(c_t)].allow & fgp_bm_bit_mask(c_t));
 }
 
-static inline void fgp_slot_zero_allow(struct fgp_profile *p)
+static inline void fgp_slot_zero_allow(struct fgp_state *st, u32 slot)
 {
 	u32 i;
-	for (i = 0; i < FGP_BM_WORDS; i++)
-		p->words[i].allow = 0UL;
+	struct fgp_bm_word *base = &st->words[slot * st->stride_words];
+	for (i = 0; i < st->stride_words; i++)
+		base[i].allow = 0ULL;
 }
 
 static void fgp_rebuild_caller_eff(struct fgp_state *st)
 {
 	u32 i;
-	u32 active_mask = 0U;
+	u32 max_s = st->num_slots;
+	u32 active_cnt = 0U;
 	bool scoped = (st->caller_mode == FGP_CALLER_SCOPED);
 
+	if (max_s > 0U)
+		bitmap_zero(fgp_seen_slots, max_s + 1U);
+
 	for (i = 0; i < APPID_COUNT; i++) {
-		u8 prof = st->caller_profile[i];
-		if (prof > 0U && prof <= FGP_MAX_PROFILES)
-			active_mask |= (1U << (prof - 1U));
+		u16 prof = st->caller_profile[i];
+		if (prof > 0U && prof <= max_s) {
+			if (!test_bit(prof, fgp_seen_slots)) {
+				__set_bit(prof, fgp_seen_slots);
+				active_cnt++;
+			}
+		}
 
 		if (test_bit(i, st->caller_exempt_appids)) {
 			st->caller_eff[i] = FGP_CALLER_EFF_PASS;
 		} else {
-			if (prof > 0U && prof <= FGP_MAX_PROFILES)
+			if (prof > 0U && prof <= max_s)
 				st->caller_eff[i] = prof;
 			else if (scoped && !test_bit(i, st->caller_scope_appids))
 				st->caller_eff[i] = FGP_CALLER_EFF_PASS;
@@ -421,22 +571,53 @@ static void fgp_rebuild_caller_eff(struct fgp_state *st)
 				st->caller_eff[i] = 0U;
 		}
 	}
-	st->profile_active_mask = active_mask;
+	st->active_profiles = active_cnt;
 }
 
-static void fgp_init_state_defaults(struct fgp_state *st)
+static void fgp_reset_state_metadata(struct fgp_state *st, u32 num_slots, u32 stride_words)
 {
-	memset(st, 0, sizeof(*st));
-	st->slots[0].mode = FGP_MODE_BLACKLIST;
 	st->caller_mode = FGP_CALLER_ALL;
 	st->flags = FGP_DEFAULT_FLAGS;
+	st->active_profiles = 0U;
+	st->num_slots = num_slots;
+	st->stride_words = stride_words;
+	st->next_target = 1U;
+	memset(st->target_map, 0, sizeof(st->target_map));
+	bitmap_zero(st->caller_scope_appids, APPID_COUNT);
+	bitmap_zero(st->caller_exempt_appids, APPID_COUNT);
+	memset(st->caller_profile, 0, sizeof(st->caller_profile));
+	memset(st->caller_eff, 0, sizeof(st->caller_eff));
+
+	if (stride_words > 0U) {
+		u32 total_words = (num_slots + 1U) * stride_words;
+		memset(st->words, 0, (size_t)total_words * sizeof(struct fgp_bm_word));
+		memset(st->slot_mode, 0, (size_t)(num_slots + 1U));
+	} else if (st->words_cap > 0U) {
+		st->words[0].hidden = 0ULL;
+		st->words[0].allow = 0ULL;
+		st->slot_mode[0] = FGP_MODE_BLACKLIST;
+	}
+}
+
+static bool fgp_schedule_resize_locked(u32 shd_idx, u32 need_slots, u32 need_words)
+{
+	if (fgp_alloc_busy)
+		return true;
+	fgp_alloc_busy = true;
+	fgp_alloc_buf_idx = shd_idx;
+	fgp_alloc_need_slots = need_slots;
+	fgp_alloc_need_words = need_words;
+	fgp_alloc_last_err = 0;
+	schedule_work(&fgp_alloc_work);
+	return true;
 }
 
 static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 {
 	u32 op = (cmd >> 16) & 0xFU;
 	u32 arg = cmd & 0xFFFFU;
-	u32 slot = (u32)uregs->regs[3];
+	u64 x3 = uregs->regs[3];
+	u32 slot = (u32)x3;
 	u32 res = 0U;
 	bool ok = false;
 
@@ -445,7 +626,6 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	    arg >= FGP_ISO_HOST_ARG_BASE &&
 	    arg < FGP_ISO_HOST_ARG_BASE + ISO_APPID_COUNT) {
 		u32 iso_app = MIN_ISOLATED_PROCESS_UID + (arg - FGP_ISO_HOST_ARG_BASE);
-		u64 x3 = uregs->regs[3];
 		u32 host_app = (u32)(x3 & 0xFFFFU);
 		u32 iso_user = (u32)(x3 >> 16);
 
@@ -459,7 +639,7 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 
 	/* Lock-free isolated host query (x3 = full iso_uid) */
 	if (op == FGP_OP_GET_STATUS && arg == FGP_STAT_ISO_QUERY) {
-		u32 iso_uid = (u32)uregs->regs[3];
+		u32 iso_uid = (u32)x3;
 		u32 iso_user = uid_to_userid(iso_uid);
 		u32 iso_app = iso_uid - iso_user * AID_USER_OFFSET;
 
@@ -471,12 +651,12 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		return INVALID_UID;
 	}
 
-	if (slot > FGP_MAX_PROFILES) {
+	if (op != FGP_OP_TX_BEGIN && slot > FGP_MAX_PROFILES) {
 		uregs->regs[2] = FGP_CTL_NACK_MAGIC;
 		return INVALID_UID;
 	}
 
-	/* Pure read-only operations: lock-free read of active buffer, never touch shadow */
+	/* Pure read-only operations: lock-free RCU read of active buffer, never touch shadow */
 	if (op == FGP_OP_PING) {
 		ok = (arg == 0U || arg == FGP_PROTO_VERSION);
 		res = FGP_PROTO_VERSION;
@@ -485,32 +665,43 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	}
 
 	if (op == FGP_OP_GET_STATUS) {
+		rcu_read_lock();
 		const struct fgp_state *act = &fgp_states[smp_load_acquire(&fgp_active_idx) & 1U];
 
 		if (arg == FGP_STAT_PACKED) {
-			u32 cur_mode = (u32)act->slots[slot].mode;
-			u32 pcnt = fgp_popcount32(act->profile_active_mask);
+			if (slot <= act->num_slots) {
+				u32 cur_mode = (u32)act->slot_mode[slot];
+				u32 pcnt = (act->active_profiles > 255U) ? 255U : act->active_profiles;
 
-			res = (READ_ONCE(fgp_backend_type) & 0x3U) |
-			      ((cur_mode & 0x3U) << 2) |
-			      ((act->caller_mode & 0x1U) << 4) |
-			      ((act->flags & FGP_FLAG_MASK) << 8) |
-			      ((pcnt & 0x3FU) << 16);
-			ok = true;
+				res = (READ_ONCE(fgp_backend_type) & 0x3U) |
+				      ((cur_mode & 0x3U) << 2) |
+				      ((act->caller_mode & 0x1U) << 4) |
+				      ((act->flags & FGP_FLAG_MASK) << 8) |
+				      ((pcnt & 0xFFU) << 16);
+				ok = true;
+			}
 		} else if (arg == FGP_STAT_ISO_COUNT) {
 			res = READ_ONCE(fgp_iso_mapped_cnt);
 			ok = true;
+		} else if (arg == FGP_STAT_PROFILE_COUNT) {
+			res = act->active_profiles;
+			ok = true;
 		} else if (arg >= FGP_STAT_HIDE_BASE && arg < FGP_STAT_HIDE_BASE + APPID_COUNT) {
-			res = fgp_slot_test_hidden(&act->slots[slot], arg - FGP_STAT_HIDE_BASE) ? 1U : 0U;
-			ok = true;
+			if (slot <= act->num_slots) {
+				res = fgp_slot_test_hidden(act, slot, arg - FGP_STAT_HIDE_BASE) ? 1U : 0U;
+				ok = true;
+			}
 		} else if (arg >= FGP_STAT_ALLOW_BASE && arg < FGP_STAT_ALLOW_BASE + APPID_COUNT) {
-			res = fgp_slot_test_allow(&act->slots[slot], arg - FGP_STAT_ALLOW_BASE) ? 1U : 0U;
-			ok = true;
+			if (slot <= act->num_slots) {
+				res = fgp_slot_test_allow(act, slot, arg - FGP_STAT_ALLOW_BASE) ? 1U : 0U;
+				ok = true;
+			}
 		} else if (arg >= FGP_STAT_SCOPE_BASE && arg < FGP_STAT_SCOPE_BASE + APPID_COUNT) {
 			u32 idx = arg - FGP_STAT_SCOPE_BASE;
 			res = (test_bit(idx, act->caller_scope_appids) || act->caller_profile[idx] != 0U) ? 1U : 0U;
 			ok = true;
 		}
+		rcu_read_unlock();
 		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
 		return INVALID_UID;
 	}
@@ -520,11 +711,13 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	    (((arg >> 14) & 0x3U) == FGP_SUBOP_TEST)) {
 		u32 idx = arg & 0x3FFFU;
 		if (idx < APPID_COUNT) {
+			rcu_read_lock();
 			const struct fgp_state *act = &fgp_states[smp_load_acquire(&fgp_active_idx) & 1U];
 			if (op == FGP_OP_SCOPE_CTL)
 				res = (test_bit(idx, act->caller_scope_appids) || act->caller_profile[idx] != 0U) ? 1U : 0U;
 			else
 				res = test_bit(idx, act->caller_exempt_appids) ? 1U : 0U;
+			rcu_read_unlock();
 			ok = true;
 		}
 		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
@@ -534,20 +727,90 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	/* Mutating operations: serialized under spinlock (syscall context only, no IRQ disable) */
 	spin_lock(&fgp_ctl_lock);
 
+	if (fgp_alloc_busy) {
+		if (op == FGP_OP_TX_BEGIN) {
+			res = FGP_TX_PENDING;
+			ok = true;
+		}
+		spin_unlock(&fgp_ctl_lock);
+		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
+		return INVALID_UID;
+	}
+
 	u32 act_idx = fgp_active_idx & 1U;
 	u32 shd_idx = act_idx ^ 1U;
+	struct fgp_state *act = &fgp_states[act_idx];
 	struct fgp_state *shd = &fgp_states[shd_idx];
 
 	switch (op) {
-	case FGP_OP_TX_BEGIN:
+	case FGP_OP_TX_BEGIN: {
+		u32 req_slots = (u32)(x3 & 0xFFFFU);
+		u32 req_words = (u32)((x3 >> 16) & 0xFFFFU);
+
+		if (fgp_alloc_last_err) {
+			fgp_alloc_last_err = 0;
+			break;
+		}
+		if (req_slots > FGP_MAX_PROFILES || req_words > FGP_MAX_TARGET_WORDS)
+			break;
+
 		if (arg == FGP_TX_BEGIN_ZERO) {
-			fgp_init_state_defaults(shd);
-			ok = true;
+			u32 w = req_words ? req_words : FGP_DEFAULT_TARGET_WORDS;
+			u32 need_slots = req_slots + 1U;
+			u32 need_words = need_slots * w;
+
+			if (shd->slots_cap < need_slots || shd->words_cap < need_words) {
+				fgp_schedule_resize_locked(shd_idx, need_slots, need_words);
+				res = FGP_TX_PENDING;
+				ok = true;
+			} else {
+				fgp_reset_state_metadata(shd, req_slots, w);
+				ok = true;
+			}
 		} else if (arg == FGP_TX_BEGIN_CLONE) {
-			memcpy(shd, &fgp_states[act_idx], sizeof(*shd));
-			ok = true;
+			u32 clone_slots = (req_slots > act->num_slots) ? req_slots : act->num_slots;
+			u32 base_words = act->stride_words ? act->stride_words : FGP_DEFAULT_TARGET_WORDS;
+			if (act->stride_words > 0U &&
+			    act->next_target >= base_words * FGP_WORD_BITS &&
+			    base_words < FGP_MAX_TARGET_WORDS)
+				base_words++;
+			u32 clone_words = (req_words > base_words) ? req_words : base_words;
+			u32 need_slots = clone_slots + 1U;
+			u32 need_words = need_slots * clone_words;
+
+			if (shd->slots_cap < need_slots || shd->words_cap < need_words) {
+				fgp_schedule_resize_locked(shd_idx, need_slots, need_words);
+				res = FGP_TX_PENDING;
+				ok = true;
+			} else {
+				u32 s;
+				shd->caller_mode = act->caller_mode;
+				shd->flags = act->flags;
+				shd->active_profiles = act->active_profiles;
+				shd->num_slots = clone_slots;
+				shd->stride_words = clone_words;
+				shd->next_target = (act->next_target > 0U) ? act->next_target : 1U;
+				memcpy(shd->target_map, act->target_map, sizeof(shd->target_map));
+				memcpy(shd->caller_scope_appids, act->caller_scope_appids, sizeof(shd->caller_scope_appids));
+				memcpy(shd->caller_exempt_appids, act->caller_exempt_appids, sizeof(shd->caller_exempt_appids));
+				memcpy(shd->caller_profile, act->caller_profile, sizeof(shd->caller_profile));
+				memcpy(shd->caller_eff, act->caller_eff, sizeof(shd->caller_eff));
+
+				memset(shd->words, 0, (size_t)need_words * sizeof(struct fgp_bm_word));
+				memset(shd->slot_mode, 0, (size_t)need_slots);
+				for (s = 0U; s <= act->num_slots; s++) {
+					shd->slot_mode[s] = act->slot_mode[s];
+					if (act->stride_words > 0U) {
+						memcpy(&shd->words[s * clone_words],
+						       &act->words[s * act->stride_words],
+						       (size_t)act->stride_words * sizeof(struct fgp_bm_word));
+					}
+				}
+				ok = true;
+			}
 		}
 		break;
+	}
 
 	case FGP_OP_TX_COMMIT:
 		fgp_rebuild_caller_eff(shd);
@@ -556,14 +819,14 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		break;
 
 	case FGP_OP_RESET_COMMIT:
-		fgp_init_state_defaults(shd);
+		fgp_reset_state_metadata(shd, 0U, 0U);
 		smp_store_release(&fgp_active_idx, shd_idx);
 		ok = true;
 		break;
 
 	case FGP_OP_SET_MODE:
-		if (arg <= FGP_MODE_ALL) {
-			shd->slots[slot].mode = (u8)arg;
+		if (slot <= shd->num_slots && arg <= FGP_MODE_ALL) {
+			shd->slot_mode[slot] = (u8)arg;
 			ok = true;
 		}
 		break;
@@ -574,12 +837,10 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			ok = true;
 		} else if (arg == FGP_BIND_CLEAR_ALL) {
 			memset(shd->caller_profile, 0, sizeof(shd->caller_profile));
-			shd->profile_active_mask = 0U;
+			shd->active_profiles = 0U;
 			ok = true;
-		} else if (is_regular_appid(arg)) {
-			shd->caller_profile[arg - MIN_APP_PROCESS_UID] = (u8)slot;
-			if (slot > 0U)
-				shd->profile_active_mask |= (1U << (slot - 1U));
+		} else if (is_regular_appid(arg) && slot <= shd->num_slots) {
+			shd->caller_profile[arg - MIN_APP_PROCESS_UID] = (u16)slot;
 			ok = true;
 		}
 		break;
@@ -590,41 +851,41 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		break;
 
 	case FGP_OP_HIDE_ADD:
-		if (is_regular_appid(arg)) {
-			fgp_slot_set_hidden(&shd->slots[slot], arg - MIN_APP_PROCESS_UID);
-			ok = true;
-		}
+		if (slot <= shd->num_slots && shd->stride_words > 0U && is_regular_appid(arg))
+			ok = fgp_slot_set_hidden(shd, slot, arg - MIN_APP_PROCESS_UID);
 		break;
 
 	case FGP_OP_HIDE_DEL:
-		if (is_regular_appid(arg)) {
-			fgp_slot_clear_hidden(&shd->slots[slot], arg - MIN_APP_PROCESS_UID);
+		if (slot <= shd->num_slots && is_regular_appid(arg)) {
+			fgp_slot_clear_hidden(shd, slot, arg - MIN_APP_PROCESS_UID);
 			ok = true;
 		}
 		break;
 
 	case FGP_OP_HIDE_CLEAR:
-		fgp_slot_zero_hidden(&shd->slots[slot]);
-		ok = true;
-		break;
-
-	case FGP_OP_ALLOW_ADD:
-		if (is_regular_appid(arg)) {
-			fgp_slot_set_allow(&shd->slots[slot], arg - MIN_APP_PROCESS_UID);
+		if (slot <= shd->num_slots) {
+			fgp_slot_zero_hidden(shd, slot);
 			ok = true;
 		}
 		break;
 
+	case FGP_OP_ALLOW_ADD:
+		if (slot <= shd->num_slots && shd->stride_words > 0U && is_regular_appid(arg))
+			ok = fgp_slot_set_allow(shd, slot, arg - MIN_APP_PROCESS_UID);
+		break;
+
 	case FGP_OP_ALLOW_DEL:
-		if (is_regular_appid(arg)) {
-			fgp_slot_clear_allow(&shd->slots[slot], arg - MIN_APP_PROCESS_UID);
+		if (slot <= shd->num_slots && is_regular_appid(arg)) {
+			fgp_slot_clear_allow(shd, slot, arg - MIN_APP_PROCESS_UID);
 			ok = true;
 		}
 		break;
 
 	case FGP_OP_ALLOW_CLEAR:
-		fgp_slot_zero_allow(&shd->slots[slot]);
-		ok = true;
+		if (slot <= shd->num_slots) {
+			fgp_slot_zero_allow(shd, slot);
+			ok = true;
+		}
 		break;
 
 	case FGP_OP_SCOPE_CTL:
@@ -709,15 +970,20 @@ static __always_inline u32 fgp_lookup_iso_host(u32 c_uid, u32 c_app)
  */
 static __always_inline bool getpriority_should_swap(kuid_t who)
 {
+	rcu_read_lock();
 	const struct fgp_state *st = &fgp_states[smp_load_acquire(&fgp_active_idx) & 1U];
 	u32 flags = st->flags;
 
 	/* Process-global / caller-invariant gates (not dependent on target who) */
-	if (unlikely(!(flags & FGP_FLAG_ENABLED)))
+	if (unlikely(!(flags & FGP_FLAG_ENABLED))) {
+		rcu_read_unlock();
 		return false;
+	}
 
-	if ((flags & FGP_FLAG_REQUIRE_SECCOMP) && unlikely(!is_seccomp_enabled()))
+	if ((flags & FGP_FLAG_REQUIRE_SECCOMP) && unlikely(!is_seccomp_enabled())) {
+		rcu_read_unlock();
 		return false;
+	}
 
 	kuid_t cuid = current_uid();
 	u32 cval = cuid.val;
@@ -765,25 +1031,28 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	/* Prevent compiler from short-circuiting lookups into b.hi when valid == 0 */
 	asm volatile("" : "+r"(valid));
 
-	/* Single-byte caller lookup (arithmetic mask avoids any branch/OOB) */
+	/* Single-u16 caller lookup (arithmetic mask avoids any branch/OOB) */
 	u32 c_idx = (host_app - MIN_APP_PROCESS_UID) & (0U - c_mapped);
-	u8 eff = st->caller_eff[c_idx];
+	u32 eff = (u32)st->caller_eff[c_idx];
 
 	u32 c_mapped_active = c_mapped & (u32)(eff != FGP_CALLER_EFF_PASS);
 	u32 caller_active = c_mapped_active;
 
-	/* Uniform slot selection: 0 = global, 1..32 = bound per-caller profile */
-	u32 slot = (u32)eff & (0U - (c_mapped_active & (u32)(eff <= FGP_MAX_PROFILES)));
-	const struct fgp_profile *p = &st->slots[slot];
+	/* Uniform slot selection: 0 = global, 1..num_slots = bound per-caller profile */
+	u32 slot = eff & (0U - (c_mapped_active & (u32)(eff <= st->num_slots)));
 
-	/* Single cache-line target lookup for both hidden and allow bits */
+	/* Compact 2D target lookup: O(1) branchless, single 64-byte cache line per word */
 	u32 t_idx = (w_app - MIN_APP_PROCESS_UID) & (0U - w_reg);
-	const struct fgp_bm_word *w = &p->words[fgp_bm_word_idx(t_idx)];
-	unsigned long mask = fgp_bm_bit_mask(t_idx);
+	u32 c_t = (u32)st->target_map[t_idx];
+	u32 w_idx = slot * st->stride_words + fgp_bm_word_idx(c_t);
+	const struct fgp_bm_word *w = &st->words[w_idx];
+	u64 mask = fgp_bm_bit_mask(c_t);
 
 	u32 in_hidden = (u32)!!(w->hidden & mask);
 	u32 in_allow  = (u32)!!(w->allow & mask);
-	u32 mode = (u32)p->mode;
+	u32 mode = (u32)st->slot_mode[slot];
+
+	rcu_read_unlock();
 
 	u32 cross_hide = (u32)!!(flags & FGP_FLAG_HIDE_CROSS_USER) &
 			 (u32)(c_uid != w_uid) &
