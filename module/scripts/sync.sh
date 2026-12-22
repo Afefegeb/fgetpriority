@@ -130,7 +130,8 @@ stream_apps_tsv() {
 }
 
 print_default_config() {
-	cat << 'EOF'
+	_auto="${1:-0}"
+	cat << EOF
 # fgetpriority persistent configuration
 enabled=1
 mode=blacklist
@@ -140,7 +141,7 @@ filter_sandbox=1
 hide_cross_user=0
 require_seccomp=1
 auto_allow_system=1
-hma_auto_sync=0
+hma_auto_sync=$_auto
 EOF
 }
 
@@ -151,17 +152,19 @@ ensure_default_config_on_disk() {
 	fi
 
 	_tmp_cfg="$CONF_FILE.$$"
-	print_default_config > "$_tmp_cfg"
 	_hma_d="$(find_hma_dir 2>/dev/null)"
 	if [ -n "$_hma_d" ] && [ -r "$_hma_d/config.json" ]; then
-		sed -i 's/^hma_auto_sync=0$/hma_auto_sync=1/' "$_tmp_cfg" 2>/dev/null
-	elif [ -s "$_apps_file" ]; then
-		for _p in $SENSITIVE_PATTERNS; do
-			[ -z "$_p" ] && continue
-			if awk -F '\t' -v p="$_p" '$1 == p { found=1; exit } END { exit !found }' "$_apps_file"; then
-				printf 'hide_pkg=%s\n' "$_p" >> "$_tmp_cfg"
-			fi
-		done
+		print_default_config 1 > "$_tmp_cfg"
+	else
+		print_default_config 0 > "$_tmp_cfg"
+		if [ -s "$_apps_file" ]; then
+			for _p in $SENSITIVE_PATTERNS; do
+				[ -z "$_p" ] && continue
+				if awk -F '\t' -v p="$_p" '$1 == p { found=1; exit } END { exit !found }' "$_apps_file"; then
+					printf 'hide_pkg=%s\n' "$_p" >> "$_tmp_cfg"
+				fi
+			done
+		fi
 	fi
 	chmod 0600 "$_tmp_cfg" 2>/dev/null
 	mv -f "$_tmp_cfg" "$CONF_FILE"
@@ -540,13 +543,12 @@ cmd_watch_ensure() {
 		return 0
 	fi
 	[ -x "$FGPSYNC" ] || return 0
-	if [ -r "$WATCH_PID_FILE" ]; then
-		_wpid="$(cat "$WATCH_PID_FILE" 2>/dev/null | tr -dc '0-9')"
-		if [ -n "$_wpid" ] && kill -0 "$_wpid" 2>/dev/null; then
-			return 0
-		fi
+	# Use flock-backed status check (immune to PID reuse after SIGKILL)
+	if "$FGPSYNC" status 2>/dev/null | grep -q '"running":true'; then
+		return 0
 	fi
-	nohup "$FGPSYNC" watch </dev/null >/dev/null 2>&1 &
+	# fgp_sync ignores SIGHUP internally, avoiding any dependency on nohup
+	"$FGPSYNC" watch </dev/null >/dev/null 2>&1 &
 	return 0
 }
 

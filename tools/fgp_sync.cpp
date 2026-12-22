@@ -530,7 +530,7 @@ static const std::set<std::string> &exact_sus_apps() {
         "com.speedsoftware.rootexplorer",
         "me.zhanghai.android.files",
         "com.lonelycatgames.Xplore",
-        "com.fossify.filemanager",
+        "org.fossify.filemanager",
         "com.amaze.filemanager",
         "com.ceco.gravitybox.unlocker"
     };
@@ -1117,10 +1117,14 @@ static std::string serialize_config(const FgpConfig &cfg) {
 }
 
 static void merge_hma_into_config(FgpConfig &cfg, const HmaCompileResult &hma) {
-    /* Preserve ALL user flags and manual hide/allow/scope/exempt/bind_uid entries! */
+    /* Preserve ALL user flags and manual hide/allow/scope/exempt entries! */
     cfg.mode = "blacklist";
-    cfg.caller_mode = "scoped";
     cfg.auto_allow_system = false;
+    if (!hma.profiles.empty() || !cfg.scope_pkg.empty() || !cfg.scope_uid.empty()) {
+        cfg.caller_mode = "scoped";
+    } else {
+        cfg.caller_mode = "all";
+    }
 
     for (const auto &e : hma.exempt_pkg) {
         cfg.exempt_pkg.insert(e);
@@ -1128,6 +1132,7 @@ static void merge_hma_into_config(FgpConfig &cfg, const HmaCompileResult &hma) {
 
     cfg.profiles.clear();
     cfg.bind_pkg.clear();
+    cfg.bind_uid.clear();
     for (const auto &p : hma.profiles) {
         cfg.profiles[p.slot] = p;
     }
@@ -1260,20 +1265,24 @@ static std::string find_hma_dir() {
     for (const char *parent : kParents) {
         DIR *d = opendir(parent);
         if (!d) continue;
-        std::string found;
+        std::vector<std::string> dirs;
         while (struct dirent *ent = readdir(d)) {
             if (std::strncmp(ent->d_name, "hide_my_applist", 15) != 0) continue;
             std::string full = std::string(parent) + "/" + ent->d_name;
             struct stat st;
             if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-                found = full;
-                /* Prefer directory that actually contains config.json */
-                std::string cfgp = full + "/config.json";
-                if (access(cfgp.c_str(), R_OK) == 0) break;
+                dirs.push_back(std::move(full));
             }
         }
         closedir(d);
-        if (!found.empty()) return found;
+        if (dirs.empty()) continue;
+        /* Match shell glob lexicographical order deterministically */
+        std::sort(dirs.begin(), dirs.end());
+        for (const auto &full : dirs) {
+            std::string cfgp = full + "/config.json";
+            if (access(cfgp.c_str(), R_OK) == 0) return full;
+        }
+        return dirs.front();
     }
     return "";
 }
@@ -1435,6 +1444,31 @@ static int do_sync_once(const std::string &trigger, bool early, bool force) {
         write_sync_state(false, trigger, hma_dir, &compiled, "apply lock timeout");
         return 1;
     }
+    /* Re-read config.conf under lock to avoid lost updates if WebUI saved concurrently */
+    std::string latest_conf;
+    bool latest_exists = read_file_all(kConfFile, latest_conf);
+    if (latest_exists && latest_conf != existing_conf) {
+        FgpConfig fresh_cfg;
+        parse_config_text(latest_conf, fresh_cfg);
+        if (!force && !fresh_cfg.hma_auto_sync) {
+            release_apply_lock();
+            return 0;
+        }
+        if (force) fresh_cfg.hma_auto_sync = true;
+        merge_hma_into_config(fresh_cfg, compiled);
+        new_conf = serialize_config(fresh_cfg);
+        uint64_t h2 = 14695981039346656037ULL;
+        h2 = fnv1a_update(h2, new_conf.data(), new_conf.size());
+        h2 = fnv1a_update(h2, "\x00", 1);
+        for (const auto &kv : pkg2uid) {
+            h2 = fnv1a_update(h2, kv.first.data(), kv.first.size());
+            h2 = fnv1a_update(h2, ":", 1);
+            int u = kv.second;
+            h2 = fnv1a_update(h2, &u, sizeof(u));
+        }
+        std::snprintf(hex_hash, sizeof(hex_hash), "%016llx\n", static_cast<unsigned long long>(h2));
+        hash_str = hex_hash;
+    }
     bool wrote_ok = write_file_atomic(kConfFile, new_conf, 0600);
     release_apply_lock();
     if (!wrote_ok) {
@@ -1515,6 +1549,7 @@ static int cmd_watch() {
     sa.sa_handler = on_term_signal;
     sigaction(SIGTERM, &sa, nullptr);
     sigaction(SIGINT, &sa, nullptr);
+    signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
 
     int inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);

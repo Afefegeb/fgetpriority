@@ -71,4 +71,5 @@ for f in "$MODPATH"/*.sh "$MODPATH"/scripts/*.sh; do
   [ -e "$f" ] && chmod 0755 "$f"
 done
 [ -f "$MODPATH/bin/fgpctl" ] && chmod 0755 "$MODPATH/bin/fgpctl"
+[ -f "$MODPATH/bin/fgp_sync" ] && chmod 0755 "$MODPATH/bin/fgp_sync"
 [ -f "$MODPATH/ko/fgetpriority.ko" ] && chmod 0644 "$MODPATH/ko/fgetpriority.ko"

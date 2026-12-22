@@ -1186,7 +1186,8 @@
     const postCmd = newlyEnabledAuto
       ? `sh "${SYNC_SH}" hma-sync --force >/dev/null 2>&1 || sh "${SYNC_SH}" apply; sh "${SYNC_SH}" watch-ensure`
       : `sh "${SYNC_SH}" apply && sh "${SYNC_SH}" watch-ensure`;
-    const cmd = `mkdir -p /data/adb/fgetpriority && cat <<'__FGP_CONF_EOF__' > "${CONF_FILE}"\n${text}__FGP_CONF_EOF__\nchmod 0600 "${CONF_FILE}" && (${postCmd})`;
+    const tmpConf = `${CONF_FILE}.webui.$$`;
+    const cmd = `mkdir -p /data/adb/fgetpriority && cat <<'__FGP_CONF_EOF__' > "${tmpConf}"\n${text}__FGP_CONF_EOF__\nchmod 0600 "${tmpConf}" && mv -f "${tmpConf}" "${CONF_FILE}" && (${postCmd})`;
     const res = await ksuExec(cmd);
     if (res.errno === 0) {
       savedConfigSnapshot = cloneConfig(config);
@@ -1327,15 +1328,12 @@
 
         const compiled = window.FgpHma.compileHmaConfig(hmaJson, presetCache, apps);
         const patch = compiled.configPatch;
-        config.enabled = patch.enabled;
         config.mode = patch.mode;
-        config.caller_mode = patch.caller_mode;
-        if (typeof patch.filter_isolated === "boolean") config.filter_isolated = patch.filter_isolated;
-        if (typeof patch.filter_sandbox === "boolean") config.filter_sandbox = patch.filter_sandbox;
-        config.hide_cross_user = patch.hide_cross_user;
-        config.require_seccomp = patch.require_seccomp;
+        config.caller_mode = (patch.profiles && patch.profiles.length > 0) || config.scope_pkg.size > 0 || config.scope_uid.size > 0
+          ? "scoped"
+          : "all";
         config.auto_allow_system = patch.auto_allow_system;
-        /* Preserve user manual hide_pkg/hide_uid/allow_pkg/scope_pkg; union HMA exemptions */
+        /* Preserve user flags & manual hide_pkg/hide_uid/allow_pkg/scope_pkg; union HMA exemptions */
         for (const ep of (patch.exempt_pkg || [])) config.exempt_pkg.add(ep);
         config.profiles = patch.profiles;
         config.bindings = patch.bindings;
@@ -1379,10 +1377,11 @@
         return;
       }
 
-      /* Persist any pending manual edits first, then run native fgp_sync (also enables hma_auto_sync=1) */
+      /* Persist any pending manual edits atomically first, then run native fgp_sync (also enables hma_auto_sync=1) */
       if (dirty) {
         const text = serializeConfig(config);
-        await ksuExec(`mkdir -p /data/adb/fgetpriority && cat <<'__FGP_CONF_EOF__' > "${CONF_FILE}"\n${text}__FGP_CONF_EOF__\nchmod 0600 "${CONF_FILE}"`);
+        const tmpConf = `${CONF_FILE}.webui.$$`;
+        await ksuExec(`mkdir -p /data/adb/fgetpriority && cat <<'__FGP_CONF_EOF__' > "${tmpConf}"\n${text}__FGP_CONF_EOF__\nchmod 0600 "${tmpConf}" && mv -f "${tmpConf}" "${CONF_FILE}"`);
       }
 
       const nativeRes = await ksuExec(`sh "${SYNC_SH}" hma-sync --force`);
