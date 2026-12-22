@@ -1,3 +1,14 @@
+## v0.1.6 (versionCode 11)
+
+- **Unlimited dynamic per-caller policy slots (replaces fixed 32-slot limit)**:
+  - Compact 2D kernel bitmap (`target_map[10000]` + dynamic `words[slot * stride_words + (c_t >> 6)]`) with `u16 caller_eff[]`/`caller_profile[]` supporting up to 10,000 independent profiles while cutting typical memory usage nearly in half (~126 KB vs 215 KB for 13 HMA slots)
+  - Sleepable `workqueue` async `kvzalloc` resizing + `synchronize_rcu()` safe reclamation, `schedule_work()` failure guard, stepped backoff in `fgpctl` `begin_tx()` (proto v4 + `FGP_STAT_PROFILE_COUNT`), and `O(N)` linear profile export in `sync.sh`
+- **Native HMA-OSS auto-sync (`bin/fgp_sync`)**:
+  - Standalone ARM64 C++17 HMA-OSS compiler & zero-polling `inotify` watcher (no Zygisk dependency; works on both cold boot and temporary-root hot-installs) with 1:1 parity against `hma_presets.js`
+  - Watches local HMA-OSS `config.json` / `preset_cache_v2.json` and `/data/system/packages.list` (catching app install/uninstall/reinstall UID changes) with 2-second debounce, FNV-1a semantic dedup, `flock` single-instance lock, and clean watcher shutdown on uninstall
+  - Preserves user manual switches and global `hide_pkg`/`hide_uid` overlays with lock-guarded re-read and atomic WebUI config writes
+  - WebUI toggle + live auto-sync status row (automatically enabled on fresh install when local HMA-OSS is present or after tapping "Read Local HMA-OSS")
+
 ## v0.1.5 (versionCode 10)
 
 - **SDK Sandbox (`20000..29999`) exact host attribution (enabled by default)**: maps sandbox callers directly to their host app (`host_app = appId - 10000`), inheriting the exact HMA profile slot / exemption and always allowing host self-queries
