@@ -41,10 +41,13 @@ if [ "$NEED_LOAD" = "1" ]; then
 	fi
 fi
 
-# Apply initial configuration right away using packages.list fallback
+# Apply initial configuration right away using packages.list fallback,
+# then catch up HMA-OSS auto-sync and (re)start the single-instance inotify watcher.
 if [ -x "$SYNC" ]; then
 	if [ "$1" = "--no-bg" ] || [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
 		sh "$SYNC" apply >/dev/null 2>&1
+		sh "$SYNC" hma-sync boot >/dev/null 2>&1
+		sh "$SYNC" watch-restart >/dev/null 2>&1
 	else
 		sh "$SYNC" --early >/dev/null 2>&1
 		(
@@ -55,6 +58,8 @@ if [ -x "$SYNC" ]; then
 			done
 			sleep 3
 			sh "$SYNC" apply >/dev/null 2>&1
+			sh "$SYNC" hma-sync boot >/dev/null 2>&1
+			sh "$SYNC" watch-restart >/dev/null 2>&1
 		) &
 	fi
 fi

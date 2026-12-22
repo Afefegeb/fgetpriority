@@ -6,10 +6,12 @@ PATH=/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/system/bin:/vendor/bin
 SCRIPT_DIR="${0%/*}"
 MODDIR="${SCRIPT_DIR%/*}"
 FGPCTL="$MODDIR/bin/fgpctl"
+FGPSYNC="$MODDIR/bin/fgp_sync"
 CONF_DIR="/data/adb/fgetpriority"
 CONF_FILE="$CONF_DIR/config.conf"
 RUNTIME_FILE="$CONF_DIR/runtime.conf"
 LOCK_DIR="$CONF_DIR/.apply.lock"
+WATCH_PID_FILE="$CONF_DIR/.watch.pid"
 
 # Common root / hook / detector / debugging packages for quick preset selection
 SENSITIVE_PATTERNS='
@@ -138,6 +140,7 @@ filter_sandbox=1
 hide_cross_user=0
 require_seccomp=1
 auto_allow_system=1
+hma_auto_sync=0
 EOF
 }
 
@@ -149,7 +152,10 @@ ensure_default_config_on_disk() {
 
 	_tmp_cfg="$CONF_FILE.$$"
 	print_default_config > "$_tmp_cfg"
-	if [ -s "$_apps_file" ]; then
+	_hma_d="$(find_hma_dir 2>/dev/null)"
+	if [ -n "$_hma_d" ] && [ -r "$_hma_d/config.json" ]; then
+		sed -i 's/^hma_auto_sync=0$/hma_auto_sync=1/' "$_tmp_cfg" 2>/dev/null
+	elif [ -s "$_apps_file" ]; then
 		for _p in $SENSITIVE_PATTERNS; do
 			[ -z "$_p" ] && continue
 			if awk -F '\t' -v p="$_p" '$1 == p { found=1; exit } END { exit !found }' "$_apps_file"; then
@@ -506,6 +512,78 @@ cmd_reload_ko() {
 	sh "$MODDIR/service.sh" --no-bg
 }
 
+is_hma_auto_sync_enabled() {
+	[ -r "$CONF_FILE" ] || return 1
+	grep -q '^hma_auto_sync=1$' "$CONF_FILE" 2>/dev/null
+}
+
+cmd_watch_stop() {
+	if [ -r "$WATCH_PID_FILE" ]; then
+		_wpid="$(cat "$WATCH_PID_FILE" 2>/dev/null | tr -dc '0-9')"
+		if [ -n "$_wpid" ] && kill -0 "$_wpid" 2>/dev/null; then
+			kill "$_wpid" 2>/dev/null
+			_i=0
+			while kill -0 "$_wpid" 2>/dev/null && [ "$_i" -lt 15 ]; do
+				sleep 0.1 2>/dev/null || sleep 1
+				_i=$((_i + 1))
+			done
+			kill -9 "$_wpid" 2>/dev/null || true
+		fi
+		rm -f "$WATCH_PID_FILE" 2>/dev/null
+	fi
+	return 0
+}
+
+cmd_watch_ensure() {
+	if ! is_hma_auto_sync_enabled; then
+		cmd_watch_stop
+		return 0
+	fi
+	[ -x "$FGPSYNC" ] || return 0
+	if [ -r "$WATCH_PID_FILE" ]; then
+		_wpid="$(cat "$WATCH_PID_FILE" 2>/dev/null | tr -dc '0-9')"
+		if [ -n "$_wpid" ] && kill -0 "$_wpid" 2>/dev/null; then
+			return 0
+		fi
+	fi
+	nohup "$FGPSYNC" watch </dev/null >/dev/null 2>&1 &
+	return 0
+}
+
+cmd_watch_restart() {
+	cmd_watch_stop
+	cmd_watch_ensure
+}
+
+cmd_hma_sync() {
+	[ -x "$FGPSYNC" ] || return 127
+	_force_arg=""
+	_early_arg=""
+	_trig="manual"
+	for _a in "$@"; do
+		case "$_a" in
+			--force) _force_arg="--force" ;;
+			--early) _early_arg="--early" ;;
+			boot|startup|manual) _trig="$_a" ;;
+		esac
+	done
+	"$FGPSYNC" sync $_early_arg $_force_arg --trigger "$_trig"
+	_rc=$?
+	if [ "$_rc" = "0" ] && is_hma_auto_sync_enabled; then
+		cmd_watch_ensure
+	fi
+	return "$_rc"
+}
+
+cmd_hma_status() {
+	if [ -x "$FGPSYNC" ]; then
+		"$FGPSYNC" status 2>/dev/null && return 0
+	fi
+	_en="false"
+	is_hma_auto_sync_enabled && _en="true"
+	printf '{"running":false,"pid":0,"auto_sync":%s,"state":null}\n' "$_en"
+}
+
 case "${1:-apply}" in
 	apply)
 		compile_and_apply 0
@@ -538,11 +616,27 @@ case "${1:-apply}" in
 	read-hma-cache)
 		cmd_read_hma_cache
 		;;
+	hma-sync)
+		shift
+		cmd_hma_sync "$@"
+		;;
+	hma-status)
+		cmd_hma_status
+		;;
+	watch-ensure)
+		cmd_watch_ensure
+		;;
+	watch-restart)
+		cmd_watch_restart
+		;;
+	watch-stop)
+		cmd_watch_stop
+		;;
 	reload-ko)
 		cmd_reload_ko
 		;;
 	*)
-		echo "Usage: sync.sh [apply|--early|status|list-apps|preset-sensitive|read-config|find-hma|read-hma-config|read-hma-cache|reload-ko]" >&2
+		echo "Usage: sync.sh [apply|--early|status|list-apps|preset-sensitive|read-config|find-hma|read-hma-config|read-hma-cache|hma-sync|hma-status|watch-ensure|watch-restart|watch-stop|reload-ko]" >&2
 		exit 2
 		;;
 esac

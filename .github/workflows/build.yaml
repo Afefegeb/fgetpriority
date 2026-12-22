@@ -99,7 +99,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Build arm64-v8a.so
+      - name: Build arm64-v8a.so and fgp_sync
         run: |
             NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
             if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
@@ -118,7 +118,14 @@ jobs:
               echo "ERROR: arm64-v8a.so must not contain PT_TLS!" >&2
               exit 1
             fi
-            ls -lh arm64-v8a.so
+            "$TOOLCHAIN/aarch64-linux-android29-clang++" \
+              -std=c++17 -Os -Wall -Wextra -Werror \
+              -static-libstdc++ -fno-exceptions -fno-rtti \
+              -fPIE -pie -ffunction-sections -fdata-sections \
+              -Wl,--gc-sections -Wl,--build-id=none \
+              -o fgp_sync tools/fgp_sync.cpp
+            "$TOOLCHAIN/llvm-strip" -s fgp_sync
+            ls -lh arm64-v8a.so fgp_sync
 
       - name: Upload zygisk arm64-v8a.so
         uses: actions/upload-artifact@v7
@@ -126,6 +133,14 @@ jobs:
           archive: false
           name: "arm64-v8a.so"
           path: arm64-v8a.so
+          if-no-files-found: error
+
+      - name: Upload fgp_sync
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          name: "fgp_sync"
+          path: fgp_sync
           if-no-files-found: error
 
   merge:
@@ -154,6 +169,12 @@ jobs:
           name: "fgpctl"
           path: module/bin
 
+      - name: Download fgp_sync
+        uses: actions/download-artifact@v8
+        with:
+          name: "fgp_sync"
+          path: module/bin
+
       - name: Download zygisk bridge
         uses: actions/download-artifact@v8
         with:
@@ -164,7 +185,7 @@ jobs:
         id: zip
         run: |
             cd module/
-            chmod 0755 bin/fgpctl scripts/*.sh *.sh
+            chmod 0755 bin/fgpctl bin/fgp_sync scripts/*.sh *.sh
             VERSION=$(grep '^version=' module.prop | cut -f2 -d=)
             VERSION_CODE=$(grep '^versionCode=' module.prop | cut -f2 -d=)
             RELEASE_TAG="${VERSION}-${VERSION_CODE}"

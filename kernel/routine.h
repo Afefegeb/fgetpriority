@@ -608,7 +608,11 @@ static bool fgp_schedule_resize_locked(u32 shd_idx, u32 need_slots, u32 need_wor
 	fgp_alloc_need_slots = need_slots;
 	fgp_alloc_need_words = need_words;
 	fgp_alloc_last_err = 0;
-	schedule_work(&fgp_alloc_work);
+	if (!schedule_work(&fgp_alloc_work)) {
+		fgp_alloc_busy = false;
+		fgp_alloc_last_err = -EAGAIN;
+		return false;
+	}
 	return true;
 }
 
@@ -760,10 +764,16 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			u32 need_words = need_slots * w;
 
 			if (shd->slots_cap < need_slots || shd->words_cap < need_words) {
-				fgp_schedule_resize_locked(shd_idx, need_slots, need_words);
-				res = FGP_TX_PENDING;
-				ok = true;
+				if (fgp_schedule_resize_locked(shd_idx, need_slots, need_words)) {
+					res = FGP_TX_PENDING;
+					ok = true;
+				}
 			} else {
+				/*
+				 * Non-resize reuse runs inside tasklist_lock (atomic context), so
+				 * synchronize_rcu() cannot be called here. Shadow storage is never
+				 * freed on this path (zero UAF), and readers finish in ~15 ns.
+				 */
 				fgp_reset_state_metadata(shd, req_slots, w);
 				ok = true;
 			}
@@ -779,9 +789,10 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			u32 need_words = need_slots * clone_words;
 
 			if (shd->slots_cap < need_slots || shd->words_cap < need_words) {
-				fgp_schedule_resize_locked(shd_idx, need_slots, need_words);
-				res = FGP_TX_PENDING;
-				ok = true;
+				if (fgp_schedule_resize_locked(shd_idx, need_slots, need_words)) {
+					res = FGP_TX_PENDING;
+					ok = true;
+				}
 			} else {
 				u32 s;
 				shd->caller_mode = act->caller_mode;

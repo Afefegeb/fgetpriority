@@ -347,7 +347,7 @@ static int send_ctl(uint32_t op, uint32_t arg, uint32_t slot)
 static int begin_tx(uint32_t kind, uint32_t req_slots, uint32_t req_words)
 {
 	uint32_t x3 = ((req_words & 0xFFFFU) << 16) | (req_slots & 0xFFFFU);
-	for (uint32_t tries = 0; tries < 100U; tries++) {
+	for (uint32_t tries = 0; tries < 165U; tries++) {
 		uint32_t res = 0;
 		if (!send_ctl_val(FGP_OP_TX_BEGIN, kind, x3, &res))
 			return 0;
@@ -355,7 +355,8 @@ static int begin_tx(uint32_t kind, uint32_t req_slots, uint32_t req_words)
 			return 1;
 		if (res != FGP_TX_PENDING)
 			return 0;
-		raw_sleep_ms(2U);
+		uint32_t delay_ms = (tries < 25U) ? 2U : ((tries < 65U) ? 5U : 10U);
+		raw_sleep_ms(delay_ms);
 	}
 	return 0;
 }

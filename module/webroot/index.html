@@ -109,6 +109,17 @@
             导入 HMA-OSS 配置后，会自动解析预设与本机缓存，为每个作用域应用生成独立隐藏规则，保持两边可见应用一致。
           </p>
 
+          <div class="hma-auto-row">
+            <div class="toggle-info">
+              <div class="toggle-title" data-i18n="opt_hma_auto_title">自动同步 HMA-OSS 与应用变更</div>
+              <div id="hmaWatchMeta" class="toggle-desc" data-i18n="hma_watch_off">已关闭：修改 HMA-OSS 或安装新应用后需手动同步</div>
+            </div>
+            <label class="switch" aria-label="Auto sync HMA-OSS">
+              <input type="checkbox" id="optHmaAutoSync" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
           <div class="hma-actions">
             <button id="btnHmaImportLive" class="btn btn-primary" type="button" data-i18n="btn_hma_live">一键读取本机 HMA-OSS</button>
             <button id="btnHmaImportFile" class="btn btn-ghost" type="button" data-i18n="btn_hma_file">导入导出 JSON 文件</button>

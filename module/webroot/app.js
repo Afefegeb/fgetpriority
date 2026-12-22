@@ -116,9 +116,13 @@
       hma_found_full: "已检测到本机 HMA-OSS 配置与预设缓存",
       hma_found_partial: "已检测到 HMA-OSS 目录（将结合内置预设自动解析）",
       hma_not_found: "未检测到本机 HMA-OSS 目录，可直接导入导出的 JSON（会自动解析预设）",
-      hma_import_ok: "HMA-OSS 配置已导入并生成独立策略，请点击保存或已自动生效",
+      hma_import_ok: "HMA-OSS 配置已导入并生效",
       hma_import_err: "HMA-OSS 导入失败：",
-      hma_cleared: "已清除所有 HMA-OSS 独立策略槽"
+      hma_cleared: "已清除所有 HMA-OSS 独立策略槽",
+      opt_hma_auto_title: "自动同步 HMA-OSS 与应用变更",
+      hma_watch_off: "已关闭：修改 HMA-OSS 或安装新应用后需手动同步",
+      hma_watch_on: "后台事件监听运行中（0 轮询），保留手动隐藏项",
+      hma_watch_idle: "已启用自动同步（保存后立即启动监听）"
     },
     en: {
       subtitle: "UID Priority Anti-Probe Control",
@@ -230,7 +234,11 @@
       hma_not_found: "Local HMA-OSS directory not found; import an exported JSON file (presets auto-resolved)",
       hma_import_ok: "HMA-OSS rules imported and applied to kernel",
       hma_import_err: "HMA-OSS import failed: ",
-      hma_cleared: "Cleared all per-caller HMA-OSS profiles"
+      hma_cleared: "Cleared all per-caller HMA-OSS profiles",
+      opt_hma_auto_title: "Auto-Sync HMA-OSS & App Changes",
+      hma_watch_off: "Off: manually re-import after editing HMA-OSS or installing apps",
+      hma_watch_on: "Event watcher active (0 polling); manual hides preserved",
+      hma_watch_idle: "Auto-sync enabled (watcher starts on save)"
     }
   };
 
@@ -244,6 +252,7 @@
   let apps = []; // [{ pkg, uid, isSystem }]
   let statusData = null;
   let hmaEnv = { found: false, dir: "", hasConfig: false, hasPresetCache: false };
+  let hmaWatchState = { running: false, pid: 0, auto_sync: false, state: null };
   let lastHmaSummary = null;
 
   const defaultConfig = () => ({
@@ -255,6 +264,7 @@
     hide_cross_user: false,
     require_seccomp: true,
     auto_allow_system: true,
+    hma_auto_sync: false,
     hide_pkg: new Set(),
     allow_pkg: new Set(),
     scope_pkg: new Set(),
@@ -345,6 +355,7 @@
       hide_cross_user: src.hide_cross_user,
       require_seccomp: src.require_seccomp,
       auto_allow_system: src.auto_allow_system,
+      hma_auto_sync: !!src.hma_auto_sync,
       hide_pkg: new Set(src.hide_pkg),
       allow_pkg: new Set(src.allow_pkg),
       scope_pkg: new Set(src.scope_pkg),
@@ -401,6 +412,7 @@
       else if (k === "hide_cross_user") cfg.hide_cross_user = v === "1";
       else if (k === "require_seccomp") cfg.require_seccomp = v === "1";
       else if (k === "auto_allow_system") cfg.auto_allow_system = v === "1";
+      else if (k === "hma_auto_sync") cfg.hma_auto_sync = v === "1";
       else if (k === "hide_pkg" && v) cfg.hide_pkg.add(v);
       else if (k === "allow_pkg" && v) cfg.allow_pkg.add(v);
       else if (k === "scope_pkg" && v) cfg.scope_pkg.add(v);
@@ -464,7 +476,8 @@
       `filter_sandbox=${cfg.filter_sandbox ? 1 : 0}`,
       `hide_cross_user=${cfg.hide_cross_user ? 1 : 0}`,
       `require_seccomp=${cfg.require_seccomp ? 1 : 0}`,
-      `auto_allow_system=${cfg.auto_allow_system ? 1 : 0}`
+      `auto_allow_system=${cfg.auto_allow_system ? 1 : 0}`,
+      `hma_auto_sync=${cfg.hma_auto_sync ? 1 : 0}`
     ];
     for (const p of Array.from(cfg.hide_pkg).sort()) {
       const s = sanitizePkg(p);
@@ -568,10 +581,43 @@
     $("statExempt").textContent = String(counts.exempt ?? 0);
   }
 
+  function formatSyncTime(ts) {
+    if (!ts || !Number.isFinite(ts)) return "";
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function formatTriggerLabel(tr) {
+    const zhMap = {
+      hma_config: "HMA 配置变更",
+      preset_cache: "预设缓存更新",
+      packages: "应用安装/卸载",
+      hma_dir: "HMA 目录重建",
+      boot: "开机同步",
+      startup: "启动校准",
+      manual: "手动触发",
+      overflow: "批量变更"
+    };
+    const enMap = {
+      hma_config: "HMA config",
+      preset_cache: "preset cache",
+      packages: "app change",
+      hma_dir: "HMA dir",
+      boot: "boot",
+      startup: "startup",
+      manual: "manual",
+      overflow: "burst"
+    };
+    const m = lang === "zh" ? zhMap : enMap;
+    return m[tr] || tr || "";
+  }
+
   function renderHmaPanel() {
     const meta = $("hmaEnvMeta");
     const badge = $("hmaProfileBadge");
     const clearBtn = $("btnHmaClearProfiles");
+    const watchMeta = $("hmaWatchMeta");
 
     if (hmaEnv.found && hmaEnv.hasConfig && hmaEnv.hasPresetCache) {
       meta.textContent = t("hma_found_full");
@@ -579,6 +625,32 @@
       meta.textContent = t("hma_found_partial");
     } else {
       meta.textContent = t("hma_not_found");
+    }
+
+    if (watchMeta) {
+      const ws = hmaWatchState || {};
+      const st = ws.state;
+      if (!config.hma_auto_sync) {
+        watchMeta.textContent = t("hma_watch_off");
+      } else if (ws.running) {
+        if (st && st.ts) {
+          const tsStr = formatSyncTime(st.ts);
+          const trigStr = formatTriggerLabel(st.trigger);
+          if (st.ok === false && st.error) {
+            watchMeta.textContent = lang === "zh"
+              ? `监听运行中 · 最近同步失败（${tsStr}）：${st.error}`
+              : `Watcher active · Last sync failed (${tsStr}): ${st.error}`;
+          } else {
+            watchMeta.textContent = lang === "zh"
+              ? `监听运行中 · 上次同步 ${tsStr}${trigStr ? `（${trigStr}）` : ""}`
+              : `Watcher active · Last sync ${tsStr}${trigStr ? ` (${trigStr})` : ""}`;
+          }
+        } else {
+          watchMeta.textContent = t("hma_watch_on");
+        }
+      } else {
+        watchMeta.textContent = t("hma_watch_idle");
+      }
     }
 
     const pCount = (config.profiles || []).length;
@@ -666,6 +738,7 @@
     $("optHideCrossUser").checked = config.hide_cross_user;
     $("optRequireSeccomp").checked = config.require_seccomp;
     $("optAutoAllowSystem").checked = config.auto_allow_system;
+    if ($("optHmaAutoSync")) $("optHmaAutoSync").checked = !!config.hma_auto_sync;
 
     document.querySelectorAll('input[name="targetMode"]').forEach((r) => {
       r.checked = r.value === config.mode;
@@ -1029,11 +1102,12 @@
     const btn = $("refreshBtn");
     btn.classList.add("spinning");
     try {
-      const [stRes, cfgRes, appsRes, hmaRes] = await Promise.all([
+      const [stRes, cfgRes, appsRes, hmaRes, watchRes] = await Promise.all([
         ksuExec(`sh "${SYNC_SH}" status`),
         ksuExec(`sh "${SYNC_SH}" read-config`),
         ksuExec(`sh "${SYNC_SH}" list-apps`),
-        ksuExec(`sh "${SYNC_SH}" find-hma`)
+        ksuExec(`sh "${SYNC_SH}" find-hma`),
+        ksuExec(`sh "${SYNC_SH}" hma-status`)
       ]);
 
       isDemo = false;
@@ -1049,6 +1123,12 @@
         hmaEnv = JSON.parse(hmaRes.stdout.trim());
       } catch (_) {
         hmaEnv = { found: false, dir: "", hasConfig: false, hasPresetCache: false };
+      }
+
+      try {
+        hmaWatchState = JSON.parse(watchRes.stdout.trim());
+      } catch (_) {
+        hmaWatchState = { running: false, pid: 0, auto_sync: false, state: null };
       }
 
       config = parseConfigText(cfgRes.stdout);
@@ -1102,17 +1182,32 @@
       return;
     }
 
-    const cmd = `mkdir -p /data/adb/fgetpriority && cat <<'__FGP_CONF_EOF__' > "${CONF_FILE}"\n${text}__FGP_CONF_EOF__\nchmod 0600 "${CONF_FILE}" && sh "${SYNC_SH}" apply`;
+    const newlyEnabledAuto = !!config.hma_auto_sync && (!savedConfigSnapshot || !savedConfigSnapshot.hma_auto_sync);
+    const postCmd = newlyEnabledAuto
+      ? `sh "${SYNC_SH}" hma-sync --force >/dev/null 2>&1 || sh "${SYNC_SH}" apply; sh "${SYNC_SH}" watch-ensure`
+      : `sh "${SYNC_SH}" apply && sh "${SYNC_SH}" watch-ensure`;
+    const cmd = `mkdir -p /data/adb/fgetpriority && cat <<'__FGP_CONF_EOF__' > "${CONF_FILE}"\n${text}__FGP_CONF_EOF__\nchmod 0600 "${CONF_FILE}" && (${postCmd})`;
     const res = await ksuExec(cmd);
     if (res.errno === 0) {
       savedConfigSnapshot = cloneConfig(config);
       setDirty(false);
       showToast(t("toast_applied"));
-      const stRes = await ksuExec(`sh "${SYNC_SH}" status`);
-      try {
-        statusData = JSON.parse(stRes.stdout.trim());
-        renderStatus();
-      } catch (_) {}
+      if (newlyEnabledAuto) {
+        await refreshAll();
+      } else {
+        const [stRes, watchRes] = await Promise.all([
+          ksuExec(`sh "${SYNC_SH}" status`),
+          ksuExec(`sh "${SYNC_SH}" hma-status`)
+        ]);
+        try {
+          statusData = JSON.parse(stRes.stdout.trim());
+          renderStatus();
+        } catch (_) {}
+        try {
+          hmaWatchState = JSON.parse(watchRes.stdout.trim());
+          renderHmaPanel();
+        } catch (_) {}
+      }
     } else {
       showToast(t("toast_apply_err") + (res.stderr || res.stdout || `code ${res.errno}`));
     }
@@ -1158,6 +1253,13 @@
     bindToggle("optHideCrossUser", "hide_cross_user");
     bindToggle("optRequireSeccomp", "require_seccomp");
     bindToggle("optAutoAllowSystem", "auto_allow_system");
+    if ($("optHmaAutoSync")) {
+      $("optHmaAutoSync").addEventListener("change", (e) => {
+        config.hma_auto_sync = !!e.target.checked;
+        setDirty(true);
+        renderHmaPanel();
+      });
+    }
 
     document.querySelectorAll('input[name="targetMode"]').forEach((r) => {
       r.addEventListener("change", () => {
@@ -1233,10 +1335,8 @@
         config.hide_cross_user = patch.hide_cross_user;
         config.require_seccomp = patch.require_seccomp;
         config.auto_allow_system = patch.auto_allow_system;
-        config.hide_pkg = new Set(patch.hide_pkg);
-        config.allow_pkg = new Set(patch.allow_pkg);
-        config.scope_pkg = new Set(patch.scope_pkg);
-        config.exempt_pkg = new Set(patch.exempt_pkg);
+        /* Preserve user manual hide_pkg/hide_uid/allow_pkg/scope_pkg; union HMA exemptions */
+        for (const ep of (patch.exempt_pkg || [])) config.exempt_pkg.add(ep);
         config.profiles = patch.profiles;
         config.bindings = patch.bindings;
         config.bind_uid = new Map();
@@ -1253,6 +1353,13 @@
 
     $("btnHmaImportLive").addEventListener("click", async () => {
       if (isDemo) {
+        config.hma_auto_sync = true;
+        hmaWatchState = {
+          running: true,
+          pid: 1337,
+          auto_sync: true,
+          state: { ok: true, ts: Math.floor(Date.now() / 1000), trigger: "manual", scopes: 1, slots: 1, hasCache: true, error: "" }
+        };
         const demoHma = {
           configVersion: 95,
           ignoredPackagesForPresets: [],
@@ -1271,12 +1378,43 @@
         await importHmaJsonString(JSON.stringify(demoHma));
         return;
       }
-      const res = await ksuExec(`sh "${SYNC_SH}" read-hma-config`);
-      if (res.errno !== 0 || !res.stdout.trim()) {
-        showToast(t("hma_import_err") + (res.stderr || "config.json not found"));
+
+      /* Persist any pending manual edits first, then run native fgp_sync (also enables hma_auto_sync=1) */
+      if (dirty) {
+        const text = serializeConfig(config);
+        await ksuExec(`mkdir -p /data/adb/fgetpriority && cat <<'__FGP_CONF_EOF__' > "${CONF_FILE}"\n${text}__FGP_CONF_EOF__\nchmod 0600 "${CONF_FILE}"`);
+      }
+
+      const nativeRes = await ksuExec(`sh "${SYNC_SH}" hma-sync --force`);
+      if (nativeRes.errno === 0) {
+        await refreshAll();
+        if (hmaWatchState && hmaWatchState.state) {
+          const st = hmaWatchState.state;
+          lastHmaSummary = {
+            totalScopes: st.scopes || 0,
+            profileSlotsUsed: st.slots || (config.profiles ? config.profiles.length : 0),
+            hasLiveCache: !!st.hasCache,
+            warnings: st.error ? [st.error] : []
+          };
+          renderHmaPanel();
+        }
+        showToast(t("hma_import_ok"));
         return;
       }
-      await importHmaJsonString(res.stdout);
+
+      /* Fallback to JS compiler if native fgp_sync binary is absent */
+      if (nativeRes.errno === 127) {
+        config.hma_auto_sync = true;
+        const res = await ksuExec(`sh "${SYNC_SH}" read-hma-config`);
+        if (res.errno !== 0 || !res.stdout.trim()) {
+          showToast(t("hma_import_err") + (res.stderr || "config.json not found"));
+          return;
+        }
+        await importHmaJsonString(res.stdout);
+        return;
+      }
+
+      showToast(t("hma_import_err") + (nativeRes.stderr || nativeRes.stdout || `code ${nativeRes.errno}`));
     });
 
     $("btnHmaImportFile").addEventListener("click", () => {

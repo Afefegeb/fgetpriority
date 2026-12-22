@@ -19,8 +19,9 @@
 - **低开销内核 Hook**：
   - **Raw 分支热补丁（优先）**：仅原地改写 4 个优先级系统调用内的 `bl find_user` 指令，零异常开销；支持解包 Clang CFI/BTI `.cfi_jt` 跳表桩与 LTO 薄包装函数，热路径采用 64 字节缓存行对齐与无分支算术查表。
   - **Kprobe 自动兜底**：当模块超出 ARM64 `BL` ±128MB 跳转范围或特殊内核不支持时，自动回退到限定优先级系统调用（含原生 64 位与 32 位 compat）的 `find_user` kprobe。
-- **HMA-OSS 规则同步**：
-  - WebUI 支持一键读取本机 [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) 配置或导入导出 JSON，自动解析内置预设并融合本机预设缓存（`preset_cache_v2.json`），为各作用域应用生成独立内核策略槽。
+- **HMA-OSS 规则同步与自动监听**：
+  - 内置原生 `fgp_sync` 编译器与零轮询 `inotify` 事件监听，当本机 [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) 配置（`config.json` / `preset_cache_v2.json`）或已安装应用 UID（`/data/system/packages.list`）变化时自动同步内核规则，同时完整保留用户手动开关与全局叠加隐藏项（可在 WebUI 随时开关）。
+  - WebUI 同时支持一键读取本机配置、离线导入/粘贴 JSON 与实时同步状态展示。
   - 在 WebUI「要隐藏的应用」中手动添加的包名或 UID，会**自动叠加生效到所有 HMA-OSS 策略槽**。
 - **无节点控制与离线 WebUI**：
   - 通过静态无 libc 工具 `fgpctl` 经 root 寄存器协议下发配置，不创建任何 `/proc`、`/sys`、`/dev` 控制节点。

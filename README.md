@@ -19,8 +19,9 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
 - **Low-Overhead Kernel Hooks**:
   - **Raw Branch Patching (Primary)**: replaces `bl find_user` inside the four priority syscalls with a zero-exception hook, unwraps Clang CFI/BTI `.cfi_jt` jump-table stubs, supports LTO-outlined wrappers, and performs cache-line-aligned constant-access lookup before delegating to `find_user()`.
   - **Kprobe Fallback**: automatically falls back to a syscall-scoped `find_user` kprobe (covering both native ARM64 and compat ARM32 syscalls) if raw patching is out of range or unavailable.
-- **HMA-OSS Config Synchronization**:
-  - Built-in WebUI importer reads local [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) configuration (`/data/misc/hide_my_applist_*/config.json`) or exported JSON backups, automatically resolving built-in presets and local preset cache (`preset_cache_v2.json`) into per-caller kernel slots.
+- **HMA-OSS Config Synchronization & Auto-Sync**:
+  - Native `fgp_sync` compiler + zero-polling `inotify` watcher automatically keeps kernel profiles synced whenever local [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) rules (`config.json` / `preset_cache_v2.json`) or installed app UIDs (`/data/system/packages.list`) change, while preserving user manual flags and global hidden overlays (toggleable in WebUI).
+  - Built-in WebUI also supports offline JSON import/paste and live auto-sync status.
   - Entries manually added to the global **Apps to Hide** list (`hide_pkg` / `hide_uid`) automatically overlay onto all HMA-OSS policy slots.
 - **Clean Control Channel & WebUI**:
   - Runtime configuration is applied via a root-only register-backed `fgpctl` utility without creating `/proc`, `/sys`, or `/dev` control nodes.

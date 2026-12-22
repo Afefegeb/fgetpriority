@@ -589,7 +589,7 @@
     }
 
     return {
-      // Ready-to-apply fgetpriority config overlay
+      // Ready-to-apply fgetpriority config overlay (preserves user manual hide_pkg/hide_uid)
       configPatch: {
         enabled: true,
         mode: "blacklist",
@@ -598,9 +598,6 @@
         hide_cross_user: false, // Default OFF: avoid cross-user canary discrepancies
         require_seccomp: true,
         auto_allow_system: false,
-        hide_pkg: globalIsolatedHide,
-        allow_pkg: new Set(),
-        scope_pkg: new Set(),
         exempt_pkg: exemptPkg,
         profiles,
         bindings

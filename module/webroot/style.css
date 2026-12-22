@@ -962,6 +962,18 @@ input:focus {
   line-height: 1.5;
 }
 
+.hma-auto-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+}
+
 .hma-actions {
   display: grid;
   grid-template-columns: 1fr 1fr;
