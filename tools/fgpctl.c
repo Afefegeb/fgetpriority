@@ -344,12 +344,11 @@ static int send_ctl(uint32_t op, uint32_t arg, uint32_t slot)
 	return send_ctl_val(op, arg, slot, NULL);
 }
 
-static int begin_tx(uint32_t kind, uint32_t req_slots, uint32_t req_words)
+static int send_ctl_retry_pending(uint32_t op, uint32_t arg, uint32_t x3)
 {
-	uint32_t x3 = ((req_words & 0xFFFFU) << 16) | (req_slots & 0xFFFFU);
 	for (uint32_t tries = 0; tries < 165U; tries++) {
 		uint32_t res = 0;
-		if (!send_ctl_val(FGP_OP_TX_BEGIN, kind, x3, &res))
+		if (!send_ctl_val(op, arg, x3, &res))
 			return 0;
 		if (res == 0U)
 			return 1;
@@ -359,6 +358,12 @@ static int begin_tx(uint32_t kind, uint32_t req_slots, uint32_t req_words)
 		raw_sleep_ms(delay_ms);
 	}
 	return 0;
+}
+
+static int begin_tx(uint32_t kind, uint32_t req_slots, uint32_t req_words)
+{
+	uint32_t x3 = ((req_words & 0xFFFFU) << 16) | (req_slots & 0xFFFFU);
+	return send_ctl_retry_pending(FGP_OP_TX_BEGIN, kind, x3);
 }
 
 static int parse_mode(const char *s, uint32_t *out)
@@ -881,7 +886,7 @@ int fgpctl_main(int argc, char **argv)
 	if (c_strcmp(cmd, "status") == 0)
 		return cmd_status();
 	if (c_strcmp(cmd, "reset") == 0)
-		return send_ctl(FGP_OP_RESET_COMMIT, 0, 0) ? 0 : 1;
+		return send_ctl_retry_pending(FGP_OP_RESET_COMMIT, 0, 0) ? 0 : 1;
 	if (c_strcmp(cmd, "mode") == 0 && argc >= 3) {
 		uint32_t m = 0;
 		if (parse_mode(argv[2], &m) != 0)

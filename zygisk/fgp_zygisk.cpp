@@ -309,6 +309,7 @@ static pthread_key_t g_in_hook_key;
 static bool g_in_hook_key_ready = false;
 
 static int (*g_orig_connect)(int, const struct sockaddr *, socklen_t) = nullptr;
+static int (*g_orig_javacore_connect)(int, const struct sockaddr *, socklen_t) = nullptr;
 static int (*g_orig_close)(int) = nullptr;
 static int (*g_orig_javacore_close)(int) = nullptr;
 static int (*g_orig_runtime_fdsan_close)(int, uint64_t) = nullptr;
@@ -554,23 +555,41 @@ struct WriteSession {
     }
 };
 
+static void on_fd_connected(int fd, const struct sockaddr *addr, socklen_t addrlen) {
+    if (fd < 0 || !addr) return;
+    ReentryGuard guard;
+    if (!guard.entered) return;
+
+    bool is_z = false;
+    if (addr->sa_family == AF_UNIX && addrlen > offsetof(struct sockaddr_un, sun_path)) {
+        const auto *sun = reinterpret_cast<const struct sockaddr_un *>(addr);
+        size_t plen = static_cast<size_t>(addrlen - offsetof(struct sockaddr_un, sun_path));
+        is_z = is_zygote_sock_name(sun->sun_path, plen);
+    }
+
+    pthread_mutex_lock(&g_fd_mu);
+    drop_fd_locked(fd);
+    if (fd < kFdCacheSize)
+        __atomic_store_n(&g_fd_class[fd], is_z ? kFdZygote : kFdIgnore, __ATOMIC_RELEASE);
+    if (is_z) (void)find_or_alloc_slot_locked(fd);
+    pthread_mutex_unlock(&g_fd_mu);
+}
+
 static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
     int rc = g_orig_connect(fd, addr, addrlen);
     int saved_errno = errno;
-    if ((rc == 0 || saved_errno == EINPROGRESS) && fd >= 0 && addr && addr->sa_family == AF_UNIX &&
-        addrlen > offsetof(struct sockaddr_un, sun_path)) {
-        ReentryGuard guard;
-        if (guard.entered) {
-            const auto *sun = reinterpret_cast<const struct sockaddr_un *>(addr);
-            size_t plen = static_cast<size_t>(addrlen - offsetof(struct sockaddr_un, sun_path));
-            bool is_z = is_zygote_sock_name(sun->sun_path, plen);
-            pthread_mutex_lock(&g_fd_mu);
-            drop_fd_locked(fd);
-            if (fd < kFdCacheSize)
-                __atomic_store_n(&g_fd_class[fd], is_z ? kFdZygote : kFdIgnore, __ATOMIC_RELEASE);
-            if (is_z) (void)find_or_alloc_slot_locked(fd);
-            pthread_mutex_unlock(&g_fd_mu);
-        }
+    if (rc == 0 || saved_errno == EINPROGRESS) {
+        on_fd_connected(fd, addr, addrlen);
+    }
+    errno = saved_errno;
+    return rc;
+}
+
+static int hook_javacore_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
+    int rc = g_orig_javacore_connect(fd, addr, addrlen);
+    int saved_errno = errno;
+    if (rc == 0 || saved_errno == EINPROGRESS) {
+        on_fd_connected(fd, addr, addrlen);
     }
     errno = saved_errno;
     return rc;
@@ -811,10 +830,13 @@ public:
         api_->pltHookRegister(dev, ino, "writev", reinterpret_cast<void *>(hook_writev),
                               reinterpret_cast<void **>(&g_orig_writev));
 
-        /* Also hook close / android_fdsan_close_with_tag in libjavacore.so for Os.close() */
+        /* Also hook connect / close / android_fdsan_close_with_tag in libjavacore.so
+         * for Os.connect() / Os.close(), ensuring reused FDs always refresh g_fd_class. */
         dev_t jdev = 0;
         ino_t jino = 0;
         if (find_lib_dev_ino("/libjavacore.so", &jdev, &jino) && (jdev != dev || jino != ino)) {
+            api_->pltHookRegister(jdev, jino, "connect", reinterpret_cast<void *>(hook_javacore_connect),
+                                  reinterpret_cast<void **>(&g_orig_javacore_connect));
             api_->pltHookRegister(jdev, jino, "close", reinterpret_cast<void *>(hook_javacore_close),
                                   reinterpret_cast<void **>(&g_orig_javacore_close));
             api_->pltHookRegister(jdev, jino, "android_fdsan_close_with_tag",

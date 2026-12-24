@@ -941,18 +941,20 @@
     const cUser = Math.floor(callerUid / 100000);
     const isSandbox = cApp >= 20000 && cApp <= 29999;
     const hostApp = isSandbox ? (cApp - 10000) : cApp;
+    const isTargetSandbox = tApp >= 20000 && tApp <= 29999 && !!config.filter_sandbox;
+    const targetHostApp = isTargetSandbox ? (tApp - 10000) : tApp;
 
-    if (cUser === tUser && hostApp === tApp) {
+    if (cUser === tUser && hostApp === targetHostApp) {
       return {
         hidden: false,
-        reason: isSandbox
-          ? `SDK Sandbox caller ${cApp} querying its own host app ${hostApp} (host is never hidden)`
+        reason: (isSandbox || isTargetSandbox)
+          ? `Host app ${hostApp} and its own SDK Sandbox are always visible to each other`
           : "Caller == Target (self is never hidden)",
       };
     }
 
-    if (tApp < 10000 || tApp > 19999) {
-      return { hidden: false, reason: `Target appId ${tApp} is outside regular app range [10000..19999] (system / sandbox / isolated canary preserved)` };
+    if (!((tApp >= 10000 && tApp <= 19999) || isTargetSandbox)) {
+      return { hidden: false, reason: `Target appId ${tApp} is outside filtered app range (system / isolated canary preserved)` };
     }
 
     // Build effective resolved appId sets & per-caller profile map
@@ -1016,26 +1018,28 @@
       }
     }
 
-    if (effHide.has(tApp)) {
-      return { hidden: true, reason: `${scopeLabel} (${effMode}): target appId ${tApp} matched Hidden list` };
+    const targetTag = isTargetSandbox ? `SDK Sandbox ${tApp} (host ${targetHostApp})` : `target appId ${tApp}`;
+
+    if (effHide.has(targetHostApp)) {
+      return { hidden: true, reason: `${scopeLabel} (${effMode}): ${targetTag} matched Hidden list` };
     }
 
-    if (effMode !== "all" && effAllow.has(tApp)) {
-      return { hidden: false, reason: `${scopeLabel} (${effMode}): target appId ${tApp} is in Allowlist` };
+    if (effMode !== "all" && effAllow.has(targetHostApp)) {
+      return { hidden: false, reason: `${scopeLabel} (${effMode}): ${targetTag} is in Allowlist` };
     }
 
-    if (config.hide_cross_user && cUser !== tUser && hostApp !== tApp) {
+    if (config.hide_cross_user && cUser !== tUser && hostApp !== targetHostApp) {
       return { hidden: true, reason: `Cross-user probe blocked (caller user ${cUser} != target user ${tUser})` };
     }
 
     if (effMode === "blacklist") {
-      return { hidden: false, reason: `${scopeLabel} (blacklist): target appId ${tApp} is not in Hidden list` };
+      return { hidden: false, reason: `${scopeLabel} (blacklist): ${targetTag} is not in Hidden list` };
     }
     if (effMode === "allowlist") {
-      return { hidden: true, reason: `${scopeLabel} (allowlist): target appId ${tApp} is not in Allowlist` };
+      return { hidden: true, reason: `${scopeLabel} (allowlist): ${targetTag} is not in Allowlist` };
     }
 
-    return { hidden: true, reason: `${scopeLabel} (strict): regular target appId ${tApp} is hidden` };
+    return { hidden: true, reason: `${scopeLabel} (strict): ${targetTag} is hidden` };
   }
 
   function renderSimulator() {

@@ -184,6 +184,8 @@ struct fgp_state {
 	u32 slots_cap;        /* Allocated byte count in slot_mode[] (0 = static fallback) */
 	struct fgp_bm_word *words; /* Contiguous (num_slots + 1) * stride_words, or fgp_zero_word */
 	u8 *slot_mode;             /* Contiguous (num_slots + 1) bytes, or fgp_zero_mode */
+	struct rcu_head rcu_head;
+	bool rcu_safe;        /* True once RCU grace period elapsed after buffer was retired */
 	/* Dense target remapping: (appId - 10000) -> compact index (0 = unmapped) */
 	u16 target_map[APPID_COUNT];
 	DECLARE_BITMAP(caller_scope_appids, APPID_COUNT);
@@ -211,14 +213,31 @@ static struct fgp_state fgp_states[2] = {
 		.flags = FGP_DEFAULT_FLAGS,
 		.words = fgp_zero_word,
 		.slot_mode = fgp_zero_mode,
+		.rcu_safe = true,
 	},
 	[1] = {
 		.caller_mode = FGP_CALLER_ALL,
 		.flags = FGP_DEFAULT_FLAGS,
 		.words = fgp_zero_word,
 		.slot_mode = fgp_zero_mode,
+		.rcu_safe = true,
 	},
 };
+
+static void fgp_rcu_mark_safe(struct rcu_head *head)
+{
+	struct fgp_state *st = container_of(head, struct fgp_state, rcu_head);
+
+	WRITE_ONCE(st->rcu_safe, true);
+}
+
+static inline void fgp_retire_old_active(struct fgp_state *old_act)
+{
+	if (READ_ONCE(old_act->rcu_safe)) {
+		WRITE_ONCE(old_act->rcu_safe, false);
+		call_rcu(&old_act->rcu_head, fgp_rcu_mark_safe);
+	}
+}
 static u32 fgp_active_idx = 0U;
 static DEFINE_SPINLOCK(fgp_ctl_lock);
 static DECLARE_BITMAP(fgp_seen_slots, FGP_MAX_PROFILES + 1U);
@@ -732,7 +751,7 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	spin_lock(&fgp_ctl_lock);
 
 	if (fgp_alloc_busy) {
-		if (op == FGP_OP_TX_BEGIN) {
+		if (op == FGP_OP_TX_BEGIN || op == FGP_OP_RESET_COMMIT) {
 			res = FGP_TX_PENDING;
 			ok = true;
 		}
@@ -758,6 +777,17 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		if (req_slots > FGP_MAX_PROFILES || req_words > FGP_MAX_TARGET_WORDS)
 			break;
 
+		/*
+		 * Wait for the RCU grace period of the retired shadow buffer before
+		 * mutating its dimensions or bitmaps, preventing any concurrent reader
+		 * from observing a mismatched (num_slots, stride_words) pair.
+		 */
+		if (!READ_ONCE(shd->rcu_safe)) {
+			res = FGP_TX_PENDING;
+			ok = true;
+			break;
+		}
+
 		if (arg == FGP_TX_BEGIN_ZERO) {
 			u32 w = req_words ? req_words : FGP_DEFAULT_TARGET_WORDS;
 			u32 need_slots = req_slots + 1U;
@@ -769,11 +799,6 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 					ok = true;
 				}
 			} else {
-				/*
-				 * Non-resize reuse runs inside tasklist_lock (atomic context), so
-				 * synchronize_rcu() cannot be called here. Shadow storage is never
-				 * freed on this path (zero UAF), and readers finish in ~15 ns.
-				 */
 				fgp_reset_state_metadata(shd, req_slots, w);
 				ok = true;
 			}
@@ -826,12 +851,19 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	case FGP_OP_TX_COMMIT:
 		fgp_rebuild_caller_eff(shd);
 		smp_store_release(&fgp_active_idx, shd_idx);
+		fgp_retire_old_active(act);
 		ok = true;
 		break;
 
 	case FGP_OP_RESET_COMMIT:
+		if (!READ_ONCE(shd->rcu_safe)) {
+			res = FGP_TX_PENDING;
+			ok = true;
+			break;
+		}
 		fgp_reset_state_metadata(shd, 0U, 0U);
 		smp_store_release(&fgp_active_idx, shd_idx);
+		fgp_retire_old_active(act);
 		ok = true;
 		break;
 
@@ -1032,13 +1064,23 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	 */
 	u32 host_app = c_app - ((MIN_SDK_SANDBOX_UID - MIN_APP_PROCESS_UID) & (0U - c_sbx));
 	host_app = (host_app & (0U - (iso_has_host ^ 1U))) | (iso_host & (0U - iso_has_host));
-	u32 is_self = (u32)(c_uid == w_uid) & (u32)(host_app == w_app);
 
+	/*
+	 * Map target UID to its host appId:
+	 *   - Regular app (10000..19999): target_host_app = w_app
+	 *   - SDK Sandbox (20000..29999, when filter_sandbox is ON): target_host_app = w_app - 10000
+	 * Prevents hidden-host / live-sandbox contradictions while keeping host <-> own sandbox visible.
+	 */
 	u32 w_reg = (u32)is_regular_appid(w_app);
+	u32 w_sbx = (u32)is_sandbox_appid(w_app) & (u32)!!(flags & FGP_FLAG_FILTER_SANDBOX);
+	u32 w_mapped = w_reg | w_sbx;
+	u32 target_host_app = w_app - ((MIN_SDK_SANDBOX_UID - MIN_APP_PROCESS_UID) & (0U - w_sbx));
+	u32 is_self = (u32)(c_uid == w_uid) & (u32)(host_app == target_host_app);
+
 	u32 valid = (u32)uid_valid(cuid) & (u32)uid_valid(who) &
 		    (u32)(c_uid <= MAX_ANDROID_USER_ID) &
 		    (u32)(w_uid <= MAX_ANDROID_USER_ID) &
-		    (is_self ^ 1U) & w_reg;
+		    (is_self ^ 1U) & w_mapped;
 	/* Prevent compiler from short-circuiting lookups into b.hi when valid == 0 */
 	asm volatile("" : "+r"(valid));
 
@@ -1050,24 +1092,30 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	u32 caller_active = c_mapped_active;
 
 	/* Uniform slot selection: 0 = global, 1..num_slots = bound per-caller profile */
-	u32 slot = eff & (0U - (c_mapped_active & (u32)(eff <= st->num_slots)));
+	u32 num_slots = READ_ONCE(st->num_slots);
+	u32 stride = READ_ONCE(st->stride_words);
+	u32 w_cap = READ_ONCE(st->words_cap);
+	u32 s_cap = READ_ONCE(st->slots_cap);
+	u32 slot = eff & (0U - (c_mapped_active & (u32)(eff <= num_slots)));
 
-	/* Compact 2D target lookup: O(1) branchless, single 64-byte cache line per word */
-	u32 t_idx = (w_app - MIN_APP_PROCESS_UID) & (0U - w_reg);
+	/* Compact 2D target lookup: O(1) branchless + defense-in-depth bounds clamp */
+	u32 t_idx = (target_host_app - MIN_APP_PROCESS_UID) & (0U - w_mapped);
 	u32 c_t = (u32)st->target_map[t_idx];
-	u32 w_idx = slot * st->stride_words + fgp_bm_word_idx(c_t);
+	u32 w_idx = slot * stride + fgp_bm_word_idx(c_t);
+	w_idx &= (0U - (u32)(w_idx < w_cap));
 	const struct fgp_bm_word *w = &st->words[w_idx];
 	u64 mask = fgp_bm_bit_mask(c_t);
 
 	u32 in_hidden = (u32)!!(w->hidden & mask);
 	u32 in_allow  = (u32)!!(w->allow & mask);
-	u32 mode = (u32)st->slot_mode[slot];
+	u32 m_idx = slot & (0U - (u32)(slot < s_cap));
+	u32 mode = (u32)st->slot_mode[m_idx];
 
 	rcu_read_unlock();
 
 	u32 cross_hide = (u32)!!(flags & FGP_FLAG_HIDE_CROSS_USER) &
 			 (u32)(c_uid != w_uid) &
-			 (u32)(host_app != w_app);
+			 (u32)(host_app != target_host_app);
 
 	u32 hide_by_mode = (u32)(mode == FGP_MODE_ALL) |
 			   ((u32)(mode == FGP_MODE_ALLOWLIST) & (in_allow ^ 1U));
