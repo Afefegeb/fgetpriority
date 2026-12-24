@@ -86,6 +86,23 @@ static inline bool is_isolated_appid(uint32_t app) {
     return app >= kMinIsoUid && app <= kMaxIsoUid;
 }
 
+static inline bool ascii_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    for (size_t i = 0; hay[i] != '\0'; i++) {
+        size_t j = 0;
+        while (needle[j] != '\0' && hay[i + j] != '\0') {
+            char a = hay[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+            if (a != b) break;
+            j++;
+        }
+        if (needle[j] == '\0') return true;
+    }
+    return false;
+}
+
 static inline bool is_zygote_sock_name(const char *path, size_t len) {
     if (!path || len == 0) return false;
     /* Handle Linux abstract socket leading NUL byte */
@@ -98,7 +115,8 @@ static inline bool is_zygote_sock_name(const char *path, size_t len) {
     size_t i = 0;
     for (; i < n && path[i] != '\0'; i++) buf[i] = path[i];
     buf[i] = '\0';
-    return std::strstr(buf, "zygote") != nullptr || std::strstr(buf, "usap") != nullptr;
+    /* Match /dev/socket/zygote*, /dev/socket/usap*, @...WebViewZygoteInit/..., @...AppZygoteInit/... */
+    return ascii_contains_ci(buf, "zygote") || ascii_contains_ci(buf, "usap");
 }
 
 static bool parse_nonneg_int(const char *s, size_t len, int32_t *out) {
@@ -317,16 +335,20 @@ static pthread_key_t g_in_hook_key;
 static bool g_in_hook_key_ready = false;
 
 static int (*g_orig_connect)(int, const struct sockaddr *, socklen_t) = nullptr;
+static int (*g_orig_cutils_connect)(int, const struct sockaddr *, socklen_t) = nullptr;
 static int (*g_orig_javacore_connect)(int, const struct sockaddr *, socklen_t) = nullptr;
 static int (*g_orig_close)(int) = nullptr;
 static int (*g_orig_javacore_close)(int) = nullptr;
 static int (*g_orig_runtime_fdsan_close)(int, uint64_t) = nullptr;
 static int (*g_orig_javacore_fdsan_close)(int, uint64_t) = nullptr;
 static ssize_t (*g_orig_sendmsg)(int, const struct msghdr *, int) = nullptr;
+static ssize_t (*g_orig_base_sendmsg)(int, const struct msghdr *, int) = nullptr;
 static ssize_t (*g_orig_send)(int, const void *, size_t, int) = nullptr;
 static ssize_t (*g_orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = nullptr;
 static ssize_t (*g_orig_write)(int, const void *, size_t) = nullptr;
+static ssize_t (*g_orig_base_write)(int, const void *, size_t) = nullptr;
 static ssize_t (*g_orig_writev)(int, const struct iovec *, int) = nullptr;
+static ssize_t (*g_orig_base_writev)(int, const struct iovec *, int) = nullptr;
 
 static inline bool fast_ignore_fd(int fd) {
     return fd < 0 ||
@@ -604,6 +626,16 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
     return rc;
 }
 
+static int hook_cutils_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
+    int rc = g_orig_cutils_connect(fd, addr, addrlen);
+    int saved_errno = errno;
+    if (rc == 0 || saved_errno == EINPROGRESS) {
+        on_fd_connected(fd, addr, addrlen);
+    }
+    errno = saved_errno;
+    return rc;
+}
+
 static int hook_javacore_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
     int rc = g_orig_javacore_connect(fd, addr, addrlen);
     int saved_errno = errno;
@@ -657,9 +689,10 @@ static int hook_javacore_fdsan_close(int fd, uint64_t tag) {
     return g_orig_javacore_fdsan_close(fd, tag);
 }
 
-static ssize_t hook_sendmsg(int fd, const struct msghdr *msg, int flags) {
+static ssize_t dispatch_sendmsg(int fd, const struct msghdr *msg, int flags,
+                                ssize_t (*orig_fn)(int, const struct msghdr *, int)) {
     if (fast_ignore_fd(fd) || !msg || !msg->msg_iov || msg->msg_iovlen <= 0) {
-        return g_orig_sendmsg(fd, msg, flags);
+        return orig_fn(fd, msg, flags);
     }
     ssize_t rc = -1;
     int saved_errno = 0;
@@ -669,7 +702,7 @@ static ssize_t hook_sendmsg(int fd, const struct msghdr *msg, int flags) {
         if (guard.entered) {
             sess.begin(fd, msg->msg_iov, static_cast<size_t>(msg->msg_iovlen));
         }
-        rc = g_orig_sendmsg(fd, msg, flags);
+        rc = orig_fn(fd, msg, flags);
         saved_errno = errno;
         if (guard.entered) {
             sess.finish(fd, msg->msg_iov, static_cast<size_t>(msg->msg_iovlen), rc);
@@ -677,6 +710,14 @@ static ssize_t hook_sendmsg(int fd, const struct msghdr *msg, int flags) {
     }
     errno = saved_errno;
     return rc;
+}
+
+static ssize_t hook_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    return dispatch_sendmsg(fd, msg, flags, g_orig_sendmsg);
+}
+
+static ssize_t hook_base_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    return dispatch_sendmsg(fd, msg, flags, g_orig_base_sendmsg);
 }
 
 static ssize_t hook_send(int fd, const void *buf, size_t len, int flags) {
@@ -718,9 +759,10 @@ static ssize_t hook_sendto(int fd, const void *buf, size_t len, int flags,
     return rc;
 }
 
-static ssize_t hook_write(int fd, const void *buf, size_t len) {
+static ssize_t dispatch_write(int fd, const void *buf, size_t len,
+                              ssize_t (*orig_fn)(int, const void *, size_t)) {
     if (fast_ignore_fd(fd) || !buf || len == 0) {
-        return g_orig_write(fd, buf, len);
+        return orig_fn(fd, buf, len);
     }
     ssize_t rc = -1;
     int saved_errno = 0;
@@ -729,7 +771,7 @@ static ssize_t hook_write(int fd, const void *buf, size_t len) {
         struct iovec iov{const_cast<void *>(buf), len};
         WriteSession sess;
         if (guard.entered) sess.begin(fd, &iov, 1);
-        rc = g_orig_write(fd, buf, len);
+        rc = orig_fn(fd, buf, len);
         saved_errno = errno;
         if (guard.entered) sess.finish(fd, &iov, 1, rc);
     }
@@ -737,9 +779,18 @@ static ssize_t hook_write(int fd, const void *buf, size_t len) {
     return rc;
 }
 
-static ssize_t hook_writev(int fd, const struct iovec *iov, int iovcnt) {
+static ssize_t hook_write(int fd, const void *buf, size_t len) {
+    return dispatch_write(fd, buf, len, g_orig_write);
+}
+
+static ssize_t hook_base_write(int fd, const void *buf, size_t len) {
+    return dispatch_write(fd, buf, len, g_orig_base_write);
+}
+
+static ssize_t dispatch_writev(int fd, const struct iovec *iov, int iovcnt,
+                               ssize_t (*orig_fn)(int, const struct iovec *, int)) {
     if (fast_ignore_fd(fd) || !iov || iovcnt <= 0) {
-        return g_orig_writev(fd, iov, iovcnt);
+        return orig_fn(fd, iov, iovcnt);
     }
     ssize_t rc = -1;
     int saved_errno = 0;
@@ -749,7 +800,7 @@ static ssize_t hook_writev(int fd, const struct iovec *iov, int iovcnt) {
         if (guard.entered) {
             sess.begin(fd, iov, static_cast<size_t>(iovcnt));
         }
-        rc = g_orig_writev(fd, iov, iovcnt);
+        rc = orig_fn(fd, iov, iovcnt);
         saved_errno = errno;
         if (guard.entered) {
             sess.finish(fd, iov, static_cast<size_t>(iovcnt), rc);
@@ -757,6 +808,14 @@ static ssize_t hook_writev(int fd, const struct iovec *iov, int iovcnt) {
     }
     errno = saved_errno;
     return rc;
+}
+
+static ssize_t hook_writev(int fd, const struct iovec *iov, int iovcnt) {
+    return dispatch_writev(fd, iov, iovcnt, g_orig_writev);
+}
+
+static ssize_t hook_base_writev(int fd, const struct iovec *iov, int iovcnt) {
+    return dispatch_writev(fd, iov, iovcnt, g_orig_base_writev);
 }
 
 static bool find_lib_dev_ino(const char *suffix, dev_t *out_dev, ino_t *out_ino) {
@@ -853,11 +912,42 @@ public:
         api_->pltHookRegister(dev, ino, "writev", reinterpret_cast<void *>(hook_writev),
                               reinterpret_cast<void **>(&g_orig_writev));
 
+        /*
+         * Android 11-16 LocalSocketImpl.writeba_native() delegates to
+         * android::base::SendFileDescriptorVector() in /system/lib64/libbase.so
+         * (calling sendmsg()), and connectLocal() delegates to
+         * socket_local_client_connect() in /system/lib64/libcutils.so.
+         * Prefer /system/lib64/ paths so we do not match APEX copies (e.g. tethering/adbd).
+         */
+        dev_t bdev = 0;
+        ino_t bino = 0;
+        if ((find_lib_dev_ino("/system/lib64/libbase.so", &bdev, &bino) ||
+             find_lib_dev_ino("/libbase.so", &bdev, &bino)) &&
+            (bdev != dev || bino != ino)) {
+            api_->pltHookRegister(bdev, bino, "sendmsg", reinterpret_cast<void *>(hook_base_sendmsg),
+                                  reinterpret_cast<void **>(&g_orig_base_sendmsg));
+            api_->pltHookRegister(bdev, bino, "write", reinterpret_cast<void *>(hook_base_write),
+                                  reinterpret_cast<void **>(&g_orig_base_write));
+            api_->pltHookRegister(bdev, bino, "writev", reinterpret_cast<void *>(hook_base_writev),
+                                  reinterpret_cast<void **>(&g_orig_base_writev));
+        }
+
+        dev_t cdev = 0;
+        ino_t cino = 0;
+        if ((find_lib_dev_ino("/system/lib64/libcutils.so", &cdev, &cino) ||
+             find_lib_dev_ino("/libcutils.so", &cdev, &cino)) &&
+            (cdev != dev || cino != ino) && (cdev != bdev || cino != bino)) {
+            api_->pltHookRegister(cdev, cino, "connect", reinterpret_cast<void *>(hook_cutils_connect),
+                                  reinterpret_cast<void **>(&g_orig_cutils_connect));
+        }
+
         /* Also hook connect / close / android_fdsan_close_with_tag in libjavacore.so
          * for Os.connect() / Os.close(), ensuring reused FDs always refresh g_fd_class. */
         dev_t jdev = 0;
         ino_t jino = 0;
-        if (find_lib_dev_ino("/libjavacore.so", &jdev, &jino) && (jdev != dev || jino != ino)) {
+        if (find_lib_dev_ino("/libjavacore.so", &jdev, &jino) &&
+            (jdev != dev || jino != ino) && (jdev != bdev || jino != bino) &&
+            (jdev != cdev || jino != cino)) {
             api_->pltHookRegister(jdev, jino, "connect", reinterpret_cast<void *>(hook_javacore_connect),
                                   reinterpret_cast<void **>(&g_orig_javacore_connect));
             api_->pltHookRegister(jdev, jino, "close", reinterpret_cast<void *>(hook_javacore_close),
@@ -871,7 +961,8 @@ public:
             int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
             if (cfd >= 0) close(cfd);
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
-        } else if (!g_orig_sendmsg && !g_orig_write && !g_orig_writev && !g_orig_send) {
+        } else if (!g_orig_base_sendmsg && !g_orig_base_write && !g_orig_base_writev &&
+                   !g_orig_sendmsg && !g_orig_write && !g_orig_writev && !g_orig_send) {
             /* Do not dlclose after commit: connect/close PLT hooks may already be live */
             int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
             if (cfd >= 0) close(cfd);
