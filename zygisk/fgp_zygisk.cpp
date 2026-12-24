@@ -957,13 +957,25 @@ public:
                                   reinterpret_cast<void **>(&g_orig_javacore_fdsan_close));
         }
 
-        if (!api_->pltHookCommit()) {
-            int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
-            if (cfd >= 0) close(cfd);
-            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
-        } else if (!g_orig_base_sendmsg && !g_orig_base_write && !g_orig_base_writev &&
-                   !g_orig_sendmsg && !g_orig_write && !g_orig_writev && !g_orig_send) {
-            /* Do not dlclose after commit: connect/close PLT hooks may already be live */
+        /*
+         * IMPORTANT: Never call DLCLOSE_MODULE_LIBRARY after pltHookCommit(),
+         * even if pltHookCommit() returns false! Under YukiZygisk / partial-commit
+         * implementations, pltHookCommit() can return false if any single optional
+         * symbol is absent from one library while earlier GOT entries (e.g.
+         * libcutils.so!connect) remain live — dlclosing would unmap live hook code
+         * and crash system_server with SEGV_MAPERR.
+         * Instead, judge readiness purely by whether at least one write/sendmsg
+         * hook was actually installed.
+         */
+        (void)api_->pltHookCommit();
+        bool has_write_hook = (g_orig_base_sendmsg != nullptr) ||
+                              (g_orig_base_write != nullptr) ||
+                              (g_orig_base_writev != nullptr) ||
+                              (g_orig_sendmsg != nullptr) ||
+                              (g_orig_write != nullptr) ||
+                              (g_orig_writev != nullptr) ||
+                              (g_orig_send != nullptr);
+        if (!has_write_hook) {
             int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
             if (cfd >= 0) close(cfd);
         }
