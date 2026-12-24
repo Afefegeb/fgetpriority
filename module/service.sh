@@ -30,7 +30,10 @@ if [ "$NEED_LOAD" = "1" ]; then
 	addr=$(grep -m1 " [tT] kallsyms_lookup_name$" /proc/kallsyms 2>/dev/null | awk '{print "0x"$1}')
 	[ -n "$kptr_set" ] && echo "$kptr_set" > /proc/sys/kernel/kptr_restrict 2>/dev/null
 
-	if [ -n "$addr" ] && [ "$addr" != "0x" ]; then
+	case "$addr" in
+		""|0x|0x0|0x00000000|0x0000000000000000) addr="" ;;
+	esac
+	if [ -n "$addr" ]; then
 		if ! insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>/dev/null; then
 			ksud insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>/dev/null
 		fi

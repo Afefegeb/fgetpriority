@@ -1188,7 +1188,7 @@
 
     const newlyEnabledAuto = !!config.hma_auto_sync && (!savedConfigSnapshot || !savedConfigSnapshot.hma_auto_sync);
     const postCmd = newlyEnabledAuto
-      ? `sh "${SYNC_SH}" hma-sync --force >/dev/null 2>&1 || sh "${SYNC_SH}" apply; sh "${SYNC_SH}" watch-ensure`
+      ? `if sh "${SYNC_SH}" hma-sync --force >/dev/null 2>&1 || sh "${SYNC_SH}" apply; then sh "${SYNC_SH}" watch-ensure; else exit 1; fi`
       : `sh "${SYNC_SH}" apply && sh "${SYNC_SH}" watch-ensure`;
     const tmpConf = `${CONF_FILE}.webui.$$`;
     const cmd = `mkdir -p /data/adb/fgetpriority && cat <<'__FGP_CONF_EOF__' > "${tmpConf}"\n${text}__FGP_CONF_EOF__\nchmod 0600 "${tmpConf}" && mv -f "${tmpConf}" "${CONF_FILE}" && (${postCmd})`;

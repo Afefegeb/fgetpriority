@@ -185,6 +185,8 @@ found_candidate:;
 	return 0;
 }
 
+static noinline uintptr_t fgp_unwrap_cfi_jt(uintptr_t addr);
+
 static int bootstrap_module(void)
 {
 	/**
@@ -196,14 +198,14 @@ static int bootstrap_module(void)
 	 */
 	if (!kallsyms_lookup_name_fn)
 		goto bootstrap;
-		
-	constexpr char ksym[] = "kallsyms_lookup_name";
+
 	char buf[KSYM_SYMBOL_LEN];
 
-	if (sprint_symbol(buf, kallsyms_lookup_name_fn) < sizeof(ksym))
+	if (sprint_symbol(buf, kallsyms_lookup_name_fn) <= 0)
 		goto bootstrap;
 
-	if (!strstarts(buf, ksym))
+	if (!strstarts(buf, "kallsyms_lookup_name+0x0/") &&
+	    strcmp(buf, "kallsyms_lookup_name+0x0") != 0)
 		goto bootstrap;
 
 	pr_info("kallsyms_lookup_name: 0x%lx (via module_param)\n", kallsyms_lookup_name_fn);
@@ -211,7 +213,7 @@ static int bootstrap_module(void)
 
 bootstrap:;
 	constexpr char sym[] = "sprint_symbol";
-	uintptr_t addr = (uintptr_t)&sprint_symbol;
+	uintptr_t addr = fgp_unwrap_cfi_jt((uintptr_t)&sprint_symbol);
 	pr_info("%s: %s @ 0x%lx \n", __func__, sym, addr);
 	int err = bootstrap_kallsyms_lookup_name(addr);
 	if (err)
@@ -330,9 +332,10 @@ static void __exit fgetpriority_exit(void)
 {
 #ifdef MODULE
 	int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
-	pr_info("kobject_add ret: %d\n", ret);
 	if (ret)
-		panic("kobj add failed!\n");
+		pr_warn("kobject_add ret: %d\n", ret);
+	else
+		pr_info("kobject_add ret: %d\n", ret);
 
 	int r = getpriority_hook_exit();
 	if (r)

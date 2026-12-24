@@ -246,11 +246,11 @@ static int fgp_patch_syscall_group(const struct fgp_syscall_group *grp,
 			return ret;
 
 		/*
-		 * If the syscall entry is a thin wrapper (<= 128B) that calls/tail-calls
+		 * If the syscall entry is a thin wrapper (<= 256B) that calls/tail-calls
 		 * an LTO-outlined body (e.g. __do_sys_*.llvm.* under ThinLTO + PAC/SCS),
 		 * probe every external b/bl target (skipping cold paths like __stack_chk_fail).
 		 */
-		if (sz <= 128) {
+		if (sz <= 256) {
 			uintptr_t cands[8];
 			unsigned int n = fgp_collect_ext_branches(callsite, sz, sym_primary,
 								  cands, ARRAY_SIZE(cands));

@@ -61,7 +61,7 @@ else
   done
   ui_print "! No ko for $(uname -r) (KMI ${KMI:-unknown}). ko/ has: $(ls "$MODPATH/ko" | tr '\n' ' ')"
   ui_print "! A build for another KMI will not load, and forcing it in can crash or bootloop the"
-  ui_print "! device. Build your own (docs/build.md) and report the device, its KMI and uname -r."
+  ui_print "! device. Build your own (kernel/README.md & kernel/build_ddk.sh) and report the device, its KMI and uname -r."
   ui_print "! To try the closest build anyway, unsupported and at your own risk:"
   ui_print "!   su -c 'mv $MODPATH/ko/fgetpriority.ko.try $MODPATH/ko/fgetpriority.ko && reboot'"
 fi

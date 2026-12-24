@@ -16,6 +16,7 @@
 #ifdef FGPCTL_HOST_TEST
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #else
 typedef unsigned char uint8_t;
 typedef unsigned int uint32_t;
@@ -733,13 +734,17 @@ static int cmd_apply(const char *path)
 			char c = rbuf[i];
 			if (c == '\n') {
 				lbuf[llen] = '\0';
-				if (apply_line(lbuf, &cur_slot, req_slots, req_words) != 0)
+				if (apply_line(lbuf, &cur_slot, req_slots, req_words) != 0) {
 					rc = 1;
+					break;
+				}
 				llen = 0;
 			} else if (llen + 1 < sizeof(lbuf)) {
 				lbuf[llen++] = c;
 			}
 		}
+		if (rc != 0)
+			break;
 	}
 
 	raw_close((int)fd);

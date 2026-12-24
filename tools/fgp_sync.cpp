@@ -922,7 +922,14 @@ static bool compile_hma_config(const JsonVal &hma_json,
         out.profiles.push_back(std::move(cp));
     }
 
-    if (filter_installed(kHmaPkgName)) out.exempt_pkg.insert(kHmaPkgName);
+    static const char *const kHmaManagers[] = {
+        kHmaPkgName,
+        "com.tsng.hidemyapplist",
+        "icu.nullptr.hidemyapplist"
+    };
+    for (const char *m : kHmaManagers) {
+        if (filter_installed(m)) out.exempt_pkg.insert(m);
+    }
     for (const auto &p : no_hide) {
         if (filter_installed(p)) out.exempt_pkg.insert(p);
     }
@@ -1003,12 +1010,15 @@ static void parse_config_text(const std::string &text, FgpConfig &cfg) {
         else if (k == "scope_pkg" && !v.empty()) cfg.scope_pkg.insert(v);
         else if (k == "exempt_pkg" && !v.empty()) cfg.exempt_pkg.insert(v);
         else if (k == "hide_uid" || k == "allow_uid" || k == "scope_uid" || k == "exempt_uid") {
-            int u = 0;
-            if (parse_int_strict(v, u) && u >= 10000 && u <= 19999) {
-                if (k == "hide_uid") cfg.hide_uid.insert(u);
-                else if (k == "allow_uid") cfg.allow_uid.insert(u);
-                else if (k == "scope_uid") cfg.scope_uid.insert(u);
-                else cfg.exempt_uid.insert(u);
+            int raw_u = 0;
+            if (parse_int_strict(v, raw_u)) {
+                int u = raw_u % 100000;
+                if (u >= 10000 && u <= 19999) {
+                    if (k == "hide_uid") cfg.hide_uid.insert(u);
+                    else if (k == "allow_uid") cfg.allow_uid.insert(u);
+                    else if (k == "scope_uid") cfg.scope_uid.insert(u);
+                    else cfg.exempt_uid.insert(u);
+                }
             }
         } else if (k == "prof_mode" || k == "prof_sys" || k == "prof_hide_pkg" || k == "prof_allow_pkg") {
             size_t col = v.find(':');
@@ -1562,7 +1572,7 @@ static int cmd_watch() {
     std::string hma_dir;
     int wd_hma  = -1;
     int wd_misc = inotify_add_watch(inotify_fd, "/data/misc", IN_CREATE | IN_MOVED_TO);
-    int wd_sys  = inotify_add_watch(inotify_fd, "/data/system", IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE);
+    int wd_sys  = inotify_add_watch(inotify_fd, "/data/system", IN_CREATE | IN_MOVED_TO);
     int wd_conf = inotify_add_watch(inotify_fd, kConfDir, IN_CLOSE_WRITE | IN_MOVED_TO);
 
     auto refresh_hma_watch = [&]() {

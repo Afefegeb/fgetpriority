@@ -577,9 +577,11 @@
       }
     });
 
-    // Exempt HMA-OSS manager & packagesShouldNotHide as callers (exact HMAService.kt lines 961-962)
+    // Exempt HMA managers & packagesShouldNotHide as callers (exact HMAService.kt lines 961-962)
     const exemptPkg = new Set();
-    if (filterInstalled(HMA_PACKAGE_NAME)) exemptPkg.add(HMA_PACKAGE_NAME);
+    for (const mgr of [HMA_PACKAGE_NAME, "com.tsng.hidemyapplist", "icu.nullptr.hidemyapplist"]) {
+      if (filterInstalled(mgr)) exemptPkg.add(mgr);
+    }
     for (const p of PACKAGES_SHOULD_NOT_HIDE) {
       if (filterInstalled(p)) exemptPkg.add(p);
     }

@@ -12,11 +12,16 @@
 static struct kprobe *init_kprobe(const char *name, kprobe_pre_handler_t handler)
 {
 	struct kprobe *kp = kzalloc(sizeof(struct kprobe), GFP_KERNEL | __GFP_NOFAIL);
-	kp->symbol_name = name;
+	uintptr_t addr = fgp_unwrap_cfi_jt((uintptr_t)kallsyms_lookup_name(name));
+
+	if (addr)
+		kp->addr = (kprobe_opcode_t *)addr;
+	else
+		kp->symbol_name = name;
 	kp->pre_handler = handler;
 
 	int ret = register_kprobe(kp);
-	pr_info("%s: register %s kprobe: %d\n", __func__, name, ret);
+	pr_info("%s: register %s kprobe (addr=0x%lx): %d\n", __func__, name, addr, ret);
 	if (ret) {
 		kfree(kp);
 		return nullptr;

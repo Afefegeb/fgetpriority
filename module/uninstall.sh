@@ -9,14 +9,18 @@ fi
 WATCH_PID_FILE="/data/adb/fgetpriority/.watch.pid"
 if [ -r "$WATCH_PID_FILE" ]; then
 	_wpid="$(cat "$WATCH_PID_FILE" 2>/dev/null | tr -dc '0-9')"
-	if [ -n "$_wpid" ] && kill -0 "$_wpid" 2>/dev/null; then
+	if [ -n "$_wpid" ] && [ -r "/proc/$_wpid/cmdline" ] &&
+	   tr '\0' ' ' < "/proc/$_wpid/cmdline" 2>/dev/null | grep -q fgp_sync; then
 		kill "$_wpid" 2>/dev/null
 		_i=0
 		while kill -0 "$_wpid" 2>/dev/null && [ "$_i" -lt 10 ]; do
 			sleep 0.1 2>/dev/null || sleep 1
 			_i=$((_i + 1))
 		done
-		kill -9 "$_wpid" 2>/dev/null || true
+		if [ -r "/proc/$_wpid/cmdline" ] &&
+		   tr '\0' ' ' < "/proc/$_wpid/cmdline" 2>/dev/null | grep -q fgp_sync; then
+			kill -9 "$_wpid" 2>/dev/null || true
+		fi
 	fi
 fi
 

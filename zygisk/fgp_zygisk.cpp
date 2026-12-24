@@ -215,19 +215,24 @@ struct StreamParser {
 
         remaining--;
         if (remaining == 0) {
-            if (uid >= 0) {
-                uint32_t app = static_cast<uint32_t>(uid) % kUserOffset;
-                if (is_isolated_appid(app)) {
-                    IsoReport rep{};
-                    rep.iso_uid = static_cast<uint32_t>(uid);
-                    rep.flags = flags;
-                    std::memcpy(rep.package_name, package_name, sizeof(rep.package_name));
-                    std::memcpy(rep.app_data_dir, app_data_dir, sizeof(rep.app_data_dir));
-                    std::memcpy(rep.nice_name, nice_name, sizeof(rep.nice_name));
-                    emit(rep);
-                }
-            }
+            emit_if_isolated(emit);
             reset_msg();
+        }
+    }
+
+    template <typename EmitFn>
+    void emit_if_isolated(EmitFn &&emit) {
+        if (uid >= 0) {
+            uint32_t app = static_cast<uint32_t>(uid) % kUserOffset;
+            if (is_isolated_appid(app)) {
+                IsoReport rep{};
+                rep.iso_uid = static_cast<uint32_t>(uid);
+                rep.flags = flags;
+                std::memcpy(rep.package_name, package_name, sizeof(rep.package_name));
+                std::memcpy(rep.app_data_dir, app_data_dir, sizeof(rep.app_data_dir));
+                std::memcpy(rep.nice_name, nice_name, sizeof(rep.nice_name));
+                emit(rep);
+            }
         }
     }
 
@@ -244,7 +249,10 @@ struct StreamParser {
                     /* Oversized argument line still consumes 1 arg slot safely */
                     if (remaining > 0) {
                         remaining--;
-                        if (remaining == 0) reset_msg();
+                        if (remaining == 0) {
+                            emit_if_isolated(emit);
+                            reset_msg();
+                        }
                     }
                 }
                 line_len = 0;
@@ -447,6 +455,15 @@ static TrackedSlot *find_or_alloc_slot_locked(int fd) {
     return victim;
 }
 
+static TrackedSlot *find_slot_locked(int fd) {
+    for (int i = 0; i < kMaxTrackedZygoteFds; i++) {
+        if (g_slots[i].active && g_slots[i].fd == fd) {
+            return &g_slots[i];
+        }
+    }
+    return nullptr;
+}
+
 static void drop_fd_locked(int fd) {
     if (fd >= 0 && fd < kFdCacheSize)
         __atomic_store_n(&g_fd_class[fd], kFdUnknown, __ATOMIC_RELEASE);
@@ -539,16 +556,18 @@ struct WriteSession {
 
         /* EINTR, error, or partial write: roll back and replay only the sent prefix */
         pthread_mutex_lock(&g_fd_mu);
-        TrackedSlot *slot = find_or_alloc_slot_locked(fd);
-        slot->parser = saved_parser;
-        if (rc > 0) {
-            size_t left = static_cast<size_t>(rc);
-            for (size_t i = 0; i < iovcnt && left > 0; i++) {
-                if (!iov[i].iov_base || iov[i].iov_len == 0) continue;
-                size_t take = iov[i].iov_len < left ? iov[i].iov_len : left;
-                slot->parser.feed(static_cast<const char *>(iov[i].iov_base), take,
-                                  [](const IsoReport &) {});
-                left -= take;
+        TrackedSlot *slot = find_slot_locked(fd);
+        if (slot) {
+            slot->parser = saved_parser;
+            if (rc > 0) {
+                size_t left = static_cast<size_t>(rc);
+                for (size_t i = 0; i < iovcnt && left > 0; i++) {
+                    if (!iov[i].iov_base || iov[i].iov_len == 0) continue;
+                    size_t take = iov[i].iov_len < left ? iov[i].iov_len : left;
+                    slot->parser.feed(static_cast<const char *>(iov[i].iov_base), take,
+                                      [](const IsoReport &) {});
+                    left -= take;
+                }
             }
         }
         pthread_mutex_unlock(&g_fd_mu);
@@ -596,7 +615,7 @@ static int hook_javacore_connect(int fd, const struct sockaddr *addr, socklen_t 
 }
 
 static void on_fd_closing(int fd) {
-    if (fd < 0) return;
+    if (fd < 0 || __atomic_load_n(&g_comp_fd, __ATOMIC_ACQUIRE) < 0) return;
     if (fd < kFdCacheSize &&
         __atomic_load_n(&g_fd_class[fd], __ATOMIC_ACQUIRE) == kFdUnknown) {
         return;
@@ -743,10 +762,14 @@ static ssize_t hook_writev(int fd, const struct iovec *iov, int iovcnt) {
 static bool find_lib_dev_ino(const char *suffix, dev_t *out_dev, ino_t *out_ino) {
     FILE *fp = std::fopen("/proc/self/maps", "re");
     if (!fp) return false;
+    size_t slen = std::strlen(suffix);
     char line[512];
     bool found = false;
     while (std::fgets(line, sizeof(line), fp)) {
-        if (!std::strstr(line, suffix)) continue;
+        size_t llen = std::strlen(line);
+        while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r'))
+            line[--llen] = '\0';
+        if (llen < slen || std::memcmp(line + llen - slen, suffix, slen) != 0) continue;
         unsigned long maj = 0, min = 0;
         unsigned long long ino = 0;
         char perms[8] = {};
@@ -844,7 +867,12 @@ public:
                                   reinterpret_cast<void **>(&g_orig_javacore_fdsan_close));
         }
 
-        if (!api_->pltHookCommit() || (!g_orig_sendmsg && !g_orig_write && !g_orig_writev && !g_orig_send)) {
+        if (!api_->pltHookCommit()) {
+            int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
+            if (cfd >= 0) close(cfd);
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+        } else if (!g_orig_sendmsg && !g_orig_write && !g_orig_writev && !g_orig_send) {
+            /* Do not dlclose after commit: connect/close PLT hooks may already be live */
             int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
             if (cfd >= 0) close(cfd);
         }
@@ -872,6 +900,8 @@ static PkgEntry *g_pkg_table = nullptr;
 static size_t g_pkg_count = 0;
 static size_t g_pkg_cap = 0;
 static time_t g_pkg_mtime = 0;
+static long g_pkg_mtime_nsec = 0;
+static ino_t g_pkg_ino = 0;
 static off_t g_pkg_size = 0;
 
 static ReplayEntry g_replay[kReplayCacheMax];
@@ -880,7 +910,13 @@ static size_t g_replay_next = 0;
 static void reload_packages_list_locked() {
     struct stat st{};
     if (stat(kPackagesListPath, &st) != 0) return;
-    if (g_pkg_table && st.st_mtime == g_pkg_mtime && st.st_size == g_pkg_size) return;
+    if (g_pkg_table &&
+        st.st_ino == g_pkg_ino &&
+        st.st_mtim.tv_sec == g_pkg_mtime &&
+        st.st_mtim.tv_nsec == g_pkg_mtime_nsec &&
+        st.st_size == g_pkg_size) {
+        return;
+    }
 
     FILE *fp = std::fopen(kPackagesListPath, "re");
     if (!fp) return;
@@ -905,7 +941,9 @@ static void reload_packages_list_locked() {
         g_pkg_count++;
     }
     std::fclose(fp);
-    g_pkg_mtime = st.st_mtime;
+    g_pkg_ino = st.st_ino;
+    g_pkg_mtime = st.st_mtim.tv_sec;
+    g_pkg_mtime_nsec = st.st_mtim.tv_nsec;
     g_pkg_size = st.st_size;
 }
 

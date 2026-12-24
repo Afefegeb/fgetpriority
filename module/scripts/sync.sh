@@ -37,12 +37,20 @@ bin.mt.plus.canary
 '
 
 find_hma_dir() {
+	_first=""
 	for _d in /data/misc/hide_my_applist* /data/system/hide_my_applist*; do
 		if [ -d "$_d" ]; then
-			printf '%s\n' "$_d"
-			return 0
+			[ -z "$_first" ] && _first="$_d"
+			if [ -r "$_d/config.json" ]; then
+				printf '%s\n' "$_d"
+				return 0
+			fi
 		fi
 	done
+	if [ -n "$_first" ]; then
+		printf '%s\n' "$_first"
+		return 0
+	fi
 	return 1
 }
 
@@ -523,14 +531,18 @@ is_hma_auto_sync_enabled() {
 cmd_watch_stop() {
 	if [ -r "$WATCH_PID_FILE" ]; then
 		_wpid="$(cat "$WATCH_PID_FILE" 2>/dev/null | tr -dc '0-9')"
-		if [ -n "$_wpid" ] && kill -0 "$_wpid" 2>/dev/null; then
+		if [ -n "$_wpid" ] && [ -r "/proc/$_wpid/cmdline" ] &&
+		   tr '\0' ' ' < "/proc/$_wpid/cmdline" 2>/dev/null | grep -q fgp_sync; then
 			kill "$_wpid" 2>/dev/null
 			_i=0
 			while kill -0 "$_wpid" 2>/dev/null && [ "$_i" -lt 15 ]; do
 				sleep 0.1 2>/dev/null || sleep 1
 				_i=$((_i + 1))
 			done
-			kill -9 "$_wpid" 2>/dev/null || true
+			if [ -r "/proc/$_wpid/cmdline" ] &&
+			   tr '\0' ' ' < "/proc/$_wpid/cmdline" 2>/dev/null | grep -q fgp_sync; then
+				kill -9 "$_wpid" 2>/dev/null || true
+			fi
 		fi
 		rm -f "$WATCH_PID_FILE" 2>/dev/null
 	fi
