@@ -1,3 +1,27 @@
+## v0.1.7 (versionCode 12)
+
+### 中文说明
+- **`isolatedProcess`（`90000..99999`）全链路端到端打通与重构**：
+  - 修复 Android 11–16 下 `LocalSocketImpl` 实际走 `socket_local_client_connect` + `android::base::SendFileDescriptorVector` 且 `WebViewZygoteInit` / `AppZygoteInit` 含大写 `Zygote` 导致的漏捕获问题；改为直接在唯一映射的 `libandroid_runtime.so` 上挂钩，彻底规避 `/system/lib64/libbase.so` 跨 linker namespace 双重映射引发的 `AmbiguousImage` 与安全模式崩溃
+  - 移除易受 Zygisk 实现差异影响的长连接 companion socket：`system_server` 直接在进程内读取 `/data/system/packages.list` 并单次无锁 `svc #0` 写入内核（耗时 < 2 µs，支持 WebView / AppZygote / 独立隔离进程，优先解析 AMS 不可伪造的 `--package-name=` 修复 WebView 宿主归属错配）
+  - 内核仅对 root 经 `SO_PEERCRED` / `fgpctl iso ss-pid` 登记的精确 `system_server` TGID 窄幅放行隔离映射写入与计数查询，彻底封死其他 `UID 1000` 系统组件伪造，同时保持所有策略/开关/重置命令严格仅限 `UID 0`
+  - 严禁在 `pltHookCommit()` 之后调用 `DLCLOSE_MODULE_LIBRARY`，并补充 `connect` 钩子快速短路、私有映射去重校验与 `packages.list` 临时缓冲原子重载（防截断空读）
+- **SDK Sandbox 目标隐藏 & 内核并发安全加固**：
+  - 同步隐藏被隐藏应用的 SDK Sandbox 目标 UID（`20000..29999`），同时保留宿主与自身沙盒互查豁免及 WebUI 模拟器一致行为
+  - 非扩容复用影子缓冲区新增 `call_rcu()` + `rcu_safe` + `rcu_barrier()` 宽限期保护与热路径无分支越界夹紧，防止连续更新改变 `(num_slots, stride_words)` 比例触发内核越界 Panic
+  - 补充 `libjavacore.so` `connect` 挂钩覆盖 FD 复用路径，并修复 Issue #1 审核中的若干边界项（CFI 跳板解包、ThinLTO 扫描阈值、watcher 事件收敛、安装/脚本细节等）
+
+### English
+- **End-to-end `isolatedProcess` (`90000..99999`) bridge overhaul (verified live on Android 15)**:
+  - Hook `socket_local_client_connect` and `android::base::SendFileDescriptorVector` (both `borrowed_fd` and `int` ABIs) directly in uniquely mapped `libandroid_runtime.so` with case-insensitive Zygote/USAP socket matching, eliminating `/system/lib64/libbase.so` multi-namespace `AmbiguousImage` errors and Safe Mode crashes on Zygisk-Next / YukiZygisk
+  - Replace fragile persistent companion sockets with direct in-process `packages.list` resolution + lock-free `svc #0` push from `system_server` (< 2 µs latency), prioritizing authoritative AMS `--package-name=` for accurate WebView / AppZygote host attribution
+  - Lock kernel `UID 1000` iso-map delegation strictly to the root-registered `system_server` TGID (`SO_PEERCRED` in 1-shot companion handshake + `fgpctl iso ss-pid` on reload/apply), blocking spoofing from other `UID 1000` OEM system apps
+  - Never call `DLCLOSE_MODULE_LIBRARY` after `pltHookCommit()`, guard `find_lib_dev_ino()` against non-private `lsplt` mappings, short-circuit `connect` hooks when inactive, and reload `packages.list` via a temporary buffer to survive mid-truncate reads
+- **SDK Sandbox target hiding & kernel RCU concurrency hardening**:
+  - Hide SDK Sandbox target UIDs (`20000..29999`) of hidden host apps (with host↔own-sandbox self-exemption and WebUI simulator parity)
+  - Guard non-resize shadow buffer reuse with `call_rcu()` / `rcu_safe` / `rcu_barrier()` plus branchless hot-path bounds clamping to prevent OOB panics on `(num_slots, stride_words)` shape changes
+  - Hook `libjavacore.so` `connect` for FD reuse and integrate audited edge-case fixes from Issue #1 (CFI unwrap, ThinLTO scan threshold, watcher `IN_CLOSE_WRITE` noise reduction, and script hardening)
+
 ## v0.1.6 (versionCode 11)
 
 - **Unlimited dynamic per-caller policy slots (replaces fixed 32-slot limit)**:
