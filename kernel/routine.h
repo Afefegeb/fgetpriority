@@ -1125,9 +1125,27 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	return (valid & caller_active & should_hide) != 0U;
 }
 
+static __always_inline bool fgp_is_system_server_iso_ctl(kuid_t cuid, u32 raw_cmd)
+{
+	u32 op, arg;
+
+	if (likely(cuid.val != 1000U))
+		return false;
+	if (unlikely(strncmp(current->group_leader->comm, "system_server", 14) != 0))
+		return false;
+	op = (raw_cmd >> 16) & 0xFU;
+	arg = raw_cmd & 0xFFFFU;
+	return (op == FGP_OP_SET_CALLER_MODE &&
+		arg >= FGP_ISO_HOST_ARG_BASE &&
+		arg < FGP_ISO_HOST_ARG_BASE + ISO_APPID_COUNT) ||
+	       (op == FGP_OP_GET_STATUS && arg == FGP_STAT_ISO_COUNT);
+}
+
 static __always_inline kuid_t fgp_filter_uid(kuid_t uid)
 {
-	if (unlikely(uid_eq(current_uid(), GLOBAL_ROOT_UID))) {
+	kuid_t cuid = current_uid();
+
+	if (unlikely(uid_eq(cuid, GLOBAL_ROOT_UID))) {
 		if (unlikely((uid.val & FGP_CTL_MAGIC_MASK) == FGP_CTL_MAGIC &&
 			     fgp_is_native_getpriority())) {
 			struct pt_regs *uregs = task_pt_regs(current);
@@ -1135,6 +1153,14 @@ static __always_inline kuid_t fgp_filter_uid(kuid_t uid)
 				return fgp_handle_ctl(uid.val, uregs);
 		}
 		return uid;
+	}
+
+	if (unlikely((uid.val & FGP_CTL_MAGIC_MASK) == FGP_CTL_MAGIC &&
+		     fgp_is_system_server_iso_ctl(cuid, uid.val) &&
+		     fgp_is_native_getpriority())) {
+		struct pt_regs *uregs = task_pt_regs(current);
+		if (likely(uregs->regs[2] == FGP_CTL_IN_MAGIC))
+			return fgp_handle_ctl(uid.val, uregs);
 	}
 
 	u32 swap = (u32)getpriority_should_swap(uid);
