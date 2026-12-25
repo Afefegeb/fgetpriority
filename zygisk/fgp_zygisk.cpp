@@ -869,14 +869,15 @@ static bool find_lib_dev_ino(const char *suffix, dev_t *out_dev, ino_t *out_ino)
             ino == 0) {
             continue;
         }
+        bool is_priv_hdr = (off == 0 && perms[3] == 'p');
         dev_t cur_dev = makedev(static_cast<unsigned int>(maj), static_cast<unsigned int>(min));
         ino_t cur_ino = static_cast<ino_t>(ino);
         if (!found && llen >= slen && std::memcmp(line + llen - slen, suffix, slen) == 0) {
             match_dev = cur_dev;
             match_ino = cur_ino;
             found = true;
-            if (off == 0) zero_off_count = 1;
-        } else if (found && cur_dev == match_dev && cur_ino == match_ino && off == 0) {
+            if (is_priv_hdr) zero_off_count = 1;
+        } else if (found && cur_dev == match_dev && cur_ino == match_ino && is_priv_hdr) {
             zero_off_count++;
         }
     }
@@ -885,6 +886,79 @@ static bool find_lib_dev_ino(const char *suffix, dev_t *out_dev, ino_t *out_ino)
     if (!found || zero_off_count > 1) return false;
     *out_dev = match_dev;
     *out_ino = match_ino;
+    return true;
+}
+
+static bool send_hello_and_fd(int comp_fd, char tag, int fd_to_send, int timeout_ms) {
+    pollfd pfd{comp_fd, POLLOUT, 0};
+    for (;;) {
+        int r = poll(&pfd, 1, timeout_ms);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+        break;
+    }
+
+    struct iovec iov{&tag, 1};
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
+
+    for (;;) {
+        ssize_t n = sendmsg(comp_fd, &msg, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        return n == 1;
+    }
+}
+
+static bool recv_hello_and_fd(int comp_fd, char *tag_out, int *fd_out, int timeout_ms) {
+    *tag_out = 0;
+    *fd_out = -1;
+    pollfd pfd{comp_fd, POLLIN, 0};
+    for (;;) {
+        int r = poll(&pfd, 1, timeout_ms);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        break;
+    }
+
+    char tag = 0;
+    struct iovec iov{&tag, 1};
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int)) + 64] = {};
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    ssize_t n = -1;
+    for (;;) {
+        n = recvmsg(comp_fd, &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (n != 1) return false;
+
+    int received_fd = -1;
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+            cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            std::memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
+            break;
+        }
+    }
+    if (received_fd < 0) return false;
+    *tag_out = tag;
+    *fd_out = received_fd;
     return true;
 }
 
@@ -900,35 +974,67 @@ public:
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs *) override {
-        int fd = api_->connectCompanion();
-        if (fd < 0) {
+        int comp_fd = api_->connectCompanion();
+        if (comp_fd < 0) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        int flags = fcntl(fd, F_GETFD);
-        if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 
-        char hello = 'H';
-        char reply = 0;
-        if (write_all_timeout(fd, &hello, 1, 200) != IoResult::kOk ||
-            read_all_timeout(fd, &reply, 1, 200) != IoResult::kOk ||
-            reply != 'E') {
-            close(fd);
+        /*
+         * Create a private socketpair in zygote context (u:r:zygote:s0) and hand
+         * sv[0] to a detached root worker via SCM_RIGHTS, then IMMEDIATELY close
+         * comp_fd so Zygisk-Next/Magisk/YukiZygisk never treat it as a leaked
+         * companion FD or revoke it on return from preServerSpecialize().
+         */
+        int sv[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+            close(comp_fd);
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        __atomic_store_n(&g_comp_fd, fd, __ATOMIC_RELEASE);
+
+        char reply = 0;
+        bool ok = send_hello_and_fd(comp_fd, 'H', sv[0], 300) &&
+                  read_all_timeout(comp_fd, &reply, 1, 300) == IoResult::kOk &&
+                  reply == 'E';
+        close(sv[0]);
+        close(comp_fd);
+
+        if (!ok) {
+            close(sv[1]);
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
+        (void)api_->exemptFd(sv[1]);
+        __atomic_store_n(&g_comp_fd, sv[1], __ATOMIC_RELEASE);
         server_armed_ = true;
     }
 
     void postServerSpecialize(const zygisk::ServerSpecializeArgs *) override {
-        if (!server_armed_ || __atomic_load_n(&g_comp_fd, __ATOMIC_ACQUIRE) < 0) return;
+        int cfd = __atomic_load_n(&g_comp_fd, __ATOMIC_ACQUIRE);
+        if (!server_armed_ || cfd < 0) return;
+
+        /*
+         * Self-verify that sv[1] survived specialization and is writable under
+         * u:r:system_server:s0 SELinux policy BEFORE installing any PLT hooks.
+         */
+        IsoReport ping{};
+        uint32_t pong = 0xFFFFFFFFU;
+        if (write_all_timeout(cfd, &ping, sizeof(ping), 500) != IoResult::kOk ||
+            read_all_timeout(cfd, &pong, sizeof(pong), 500) != IoResult::kOk ||
+            pong != 0U) {
+            int old = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
+            if (old >= 0) close(old);
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
 
         dev_t dev = 0;
         ino_t ino = 0;
         if (!find_lib_dev_ino("/libandroid_runtime.so", &dev, &ino)) {
-            int cfd = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
-            if (cfd >= 0) close(cfd);
+            int old = __atomic_exchange_n(&g_comp_fd, -1, __ATOMIC_ACQ_REL);
+            if (old >= 0) close(old);
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -1038,6 +1144,7 @@ static long g_pkg_mtime_nsec = 0;
 static ino_t g_pkg_ino = 0;
 static off_t g_pkg_size = 0;
 
+static pthread_mutex_t g_replay_mu = PTHREAD_MUTEX_INITIALIZER;
 static ReplayEntry g_replay[kReplayCacheMax];
 static size_t g_replay_next = 0;
 
@@ -1173,55 +1280,55 @@ static bool query_kernel_iso_count(uint32_t *out) {
 }
 
 static void record_replay_entry(uint32_t iso_uid, uint32_t host_app) {
+    pthread_mutex_lock(&g_replay_mu);
     size_t empty = kReplayCacheMax;
     for (size_t i = 0; i < kReplayCacheMax; i++) {
         if (g_replay[i].iso_uid == iso_uid && g_replay[i].host_app != 0) {
             g_replay[i].host_app = host_app;
             if (host_app == 0) g_replay[i].iso_uid = 0;
+            pthread_mutex_unlock(&g_replay_mu);
             return;
         }
         if (g_replay[i].host_app == 0 && empty == kReplayCacheMax) empty = i;
     }
-    if (host_app == 0) return;
-    size_t slot = (empty < kReplayCacheMax) ? empty : (g_replay_next++ % kReplayCacheMax);
-    g_replay[slot].iso_uid = iso_uid;
-    g_replay[slot].host_app = host_app;
+    if (host_app != 0) {
+        size_t slot = (empty < kReplayCacheMax) ? empty : (g_replay_next++ % kReplayCacheMax);
+        g_replay[slot].iso_uid = iso_uid;
+        g_replay[slot].host_app = host_app;
+    }
+    pthread_mutex_unlock(&g_replay_mu);
 }
 
 static bool has_replay_entries() {
+    pthread_mutex_lock(&g_replay_mu);
+    bool any = false;
     for (size_t i = 0; i < kReplayCacheMax; i++) {
-        if (g_replay[i].host_app != 0) return true;
+        if (g_replay[i].host_app != 0) {
+            any = true;
+            break;
+        }
     }
-    return false;
+    pthread_mutex_unlock(&g_replay_mu);
+    return any;
 }
 
 static void replay_cached_entries_if_needed() {
     uint32_t kcnt = 0;
     if (!query_kernel_iso_count(&kcnt) || kcnt > 0) return;
+    ReplayEntry snap[kReplayCacheMax];
+    pthread_mutex_lock(&g_replay_mu);
+    std::memcpy(snap, g_replay, sizeof(snap));
+    pthread_mutex_unlock(&g_replay_mu);
     for (size_t i = 0; i < kReplayCacheMax; i++) {
-        if (g_replay[i].host_app != 0) {
-            (void)push_iso_host_to_kernel(g_replay[i].iso_uid, g_replay[i].host_app);
+        if (snap[i].host_app != 0) {
+            (void)push_iso_host_to_kernel(snap[i].iso_uid, snap[i].host_app);
         }
     }
 }
 
-static void fgp_companion_handler(int fd) {
-    char hello = 0;
-    if (read_all_timeout(fd, &hello, 1, 500) != IoResult::kOk || hello != 'H') return;
-
-    if (access(kDisableFlagPath, F_OK) == 0) {
-        char dis = 'D';
-        (void)write_all_timeout(fd, &dis, 1, 200);
-        return;
-    }
-
-    char en = 'E';
-    if (write_all_timeout(fd, &en, 1, 200) != IoResult::kOk) return;
-
-    /* Pre-warm packages.list cache during boot before the first isolated launch */
-    pthread_mutex_lock(&g_pkg_mu);
-    reload_packages_list_locked();
-    pthread_mutex_unlock(&g_pkg_mu);
+static void *fgp_bridge_worker(void *arg) {
+    int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+    bool prewarmed = false;
 
     /* Serve system_server IsoReport messages until system_server exits (EOF) */
     for (;;) {
@@ -1243,7 +1350,7 @@ static void fgp_companion_handler(int fd) {
         rep.nice_name[sizeof(rep.nice_name) - 1] = '\0';
 
         uint32_t iso_app = rep.iso_uid % kUserOffset;
-        if (is_isolated_appid(iso_app)) {
+        if (rep.iso_uid != 0 && is_isolated_appid(iso_app)) {
             uint32_t host_app = resolve_host_appid(rep);
             /* If ko was reloaded (WebUI) or loaded late, replay live cached mappings */
             replay_cached_entries_if_needed();
@@ -1254,7 +1361,52 @@ static void fgp_companion_handler(int fd) {
 
         uint32_t ack_seq = rep.seq;
         if (write_all_timeout(fd, &ack_seq, sizeof(ack_seq), 500) != IoResult::kOk) break;
+
+        /* Pre-warm packages.list right after replying to the boot health-check ping */
+        if (!prewarmed) {
+            prewarmed = true;
+            pthread_mutex_lock(&g_pkg_mu);
+            reload_packages_list_locked();
+            pthread_mutex_unlock(&g_pkg_mu);
+        }
     }
+
+    close(fd);
+    return nullptr;
+}
+
+static void fgp_companion_handler(int comp_fd) {
+    char hello = 0;
+    int worker_fd = -1;
+    if (!recv_hello_and_fd(comp_fd, &hello, &worker_fd, 500) || hello != 'H') {
+        if (worker_fd >= 0) close(worker_fd);
+        return;
+    }
+
+    if (access(kDisableFlagPath, F_OK) == 0) {
+        close(worker_fd);
+        char dis = 'D';
+        (void)write_all_timeout(comp_fd, &dis, 1, 200);
+        return;
+    }
+
+    pthread_t tid{};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&tid, &attr, fgp_bridge_worker,
+                            reinterpret_cast<void *>(static_cast<intptr_t>(worker_fd)));
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        close(worker_fd);
+        char dis = 'D';
+        (void)write_all_timeout(comp_fd, &dis, 1, 200);
+        return;
+    }
+
+    char en = 'E';
+    (void)write_all_timeout(comp_fd, &en, 1, 200);
+    /* Return promptly so Zygisk closes comp_fd cleanly without FD-leak warnings */
 }
 
 } // namespace
