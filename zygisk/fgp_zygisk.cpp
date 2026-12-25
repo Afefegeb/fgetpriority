@@ -63,6 +63,7 @@ static constexpr uint32_t kFgpOpGetStatus     = 0x1U;
 static constexpr uint32_t kFgpOpSetCallerMode = 0x5U;
 static constexpr uint32_t kFgpStatIsoCount    = 0x0001U;
 static constexpr uint32_t kFgpIsoHostArgBase  = 0x8000U;
+static constexpr uint32_t kFgpSsTgidArg       = 0xFFFEU;
 static constexpr uint64_t kFgpCtlInMagic      = 0x000000005A5A0000ULL;
 static constexpr uint64_t kFgpCtlAckMagic     = 0xA5A5000000000000ULL;
 static constexpr uint64_t kFgpCtlResMask      = 0xFFFFFFFF00000000ULL;
@@ -438,7 +439,9 @@ static void reload_packages_list_locked() {
     FILE *fp = std::fopen(kPackagesListPath, "re");
     if (!fp) return;
 
-    g_pkg_count = 0;
+    PkgEntry *tmp = nullptr;
+    size_t tmp_count = 0;
+    size_t tmp_cap = 0;
     char line[512];
     while (std::fgets(line, sizeof(line), fp)) {
         char pkg[192];
@@ -446,18 +449,29 @@ static void reload_packages_list_locked() {
         if (std::sscanf(line, "%191s %u", pkg, &uid) != 2) continue;
         uint32_t app = uid % kUserOffset;
         if (!is_regular_appid(app)) continue;
-        if (g_pkg_count == g_pkg_cap) {
-            size_t new_cap = g_pkg_cap ? g_pkg_cap * 2 : 512;
-            auto *nt = static_cast<PkgEntry *>(std::realloc(g_pkg_table, new_cap * sizeof(PkgEntry)));
+        if (tmp_count == tmp_cap) {
+            size_t new_cap = tmp_cap ? tmp_cap * 2 : (g_pkg_cap ? g_pkg_cap : 512);
+            auto *nt = static_cast<PkgEntry *>(std::realloc(tmp, new_cap * sizeof(PkgEntry)));
             if (!nt) break;
-            g_pkg_table = nt;
-            g_pkg_cap = new_cap;
+            tmp = nt;
+            tmp_cap = new_cap;
         }
-        std::memcpy(g_pkg_table[g_pkg_count].pkg, pkg, sizeof(pkg));
-        g_pkg_table[g_pkg_count].appid = app;
-        g_pkg_count++;
+        std::memcpy(tmp[tmp_count].pkg, pkg, sizeof(pkg));
+        tmp[tmp_count].appid = app;
+        tmp_count++;
     }
     std::fclose(fp);
+
+    /* Preserve previous valid cache if packages.list was observed mid-truncate */
+    if (tmp_count == 0) {
+        std::free(tmp);
+        return;
+    }
+
+    std::free(g_pkg_table);
+    g_pkg_table = tmp;
+    g_pkg_count = tmp_count;
+    g_pkg_cap = tmp_cap;
     g_pkg_ino = st.st_ino;
     g_pkg_mtime = st.st_mtim.tv_sec;
     g_pkg_mtime_nsec = st.st_mtim.tv_nsec;
@@ -538,6 +552,11 @@ static bool push_iso_host_to_kernel(uint32_t iso_uid, uint32_t host_appid) {
     uint32_t cmd = kFgpCtlMagic | (kFgpOpSetCallerMode << 16) | (arg & 0xFFFFU);
     uint64_t x3_val = (static_cast<uint64_t>(iso_user) << 16) | static_cast<uint64_t>(host_appid);
     return raw_fgp_ctl(cmd, x3_val, nullptr);
+}
+
+static bool push_ss_tgid_to_kernel(uint32_t tgid) {
+    uint32_t cmd = kFgpCtlMagic | (kFgpOpSetCallerMode << 16) | kFgpSsTgidArg;
+    return raw_fgp_ctl(cmd, static_cast<uint64_t>(tgid), nullptr);
 }
 
 static bool query_kernel_iso_count(uint32_t *out) {
@@ -746,7 +765,7 @@ struct WriteSession {
 };
 
 static void on_fd_connected(int fd, const struct sockaddr *addr, socklen_t addrlen) {
-    if (fd < 0 || !addr) return;
+    if (fd < 0 || !addr || __atomic_load_n(&g_bridge_active, __ATOMIC_ACQUIRE) == 0) return;
     ReentryGuard guard;
     if (!guard.entered) return;
 
@@ -776,7 +795,7 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
 }
 
 static void on_fd_connected_name(int fd, const char *name) {
-    if (fd < 0 || !name) return;
+    if (fd < 0 || !name || __atomic_load_n(&g_bridge_active, __ATOMIC_ACQUIRE) == 0) return;
     ReentryGuard guard;
     if (!guard.entered) return;
 
@@ -1050,15 +1069,22 @@ public:
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs *) override {
-        /* Standard short-lived 1-shot RPC to check root-only disable_zygisk flag */
+        /*
+         * Standard short-lived 1-shot RPC to check root-only disable_zygisk flag
+         * and let the root companion register system_server's exact TGID into
+         * fgetpriority.ko (preventing spoofing by other UID 1000 OEM services).
+         */
         int comp_fd = api_->connectCompanion();
         if (comp_fd < 0) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        char hello = 'H';
+        uint8_t req[5];
+        req[0] = 'H';
+        uint32_t pid = static_cast<uint32_t>(getpid());
+        std::memcpy(req + 1, &pid, sizeof(pid));
         char reply = 0;
-        bool enabled = (write_all_timeout(comp_fd, &hello, 1, 200) == IoResult::kOk &&
+        bool enabled = (write_all_timeout(comp_fd, req, sizeof(req), 200) == IoResult::kOk &&
                         read_all_timeout(comp_fd, &reply, 1, 200) == IoResult::kOk &&
                         reply == 'E');
         close(comp_fd);
@@ -1163,13 +1189,48 @@ private:
     bool server_armed_ = false;
 };
 
-/* ---------------- Root companion (short-lived 1-shot disable-flag check) ---------------- */
+/* ---------------- Root companion (short-lived 1-shot flag check + TGID registration) ---------------- */
+
+static bool is_app_process_pid(uint32_t pid) {
+    if (pid <= 1) return false;
+    char path[64];
+    char exe[128];
+    std::snprintf(path, sizeof(path), "/proc/%u/exe", pid);
+    ssize_t n = readlink(path, exe, sizeof(exe) - 1);
+    if (n <= 0) return false;
+    exe[n] = '\0';
+    return std::strstr(exe, "/app_process") != nullptr;
+}
 
 static void fgp_companion_handler(int comp_fd) {
-    char hello = 0;
-    if (read_all_timeout(comp_fd, &hello, 1, 300) != IoResult::kOk || hello != 'H') return;
-    char reply = (access(kDisableFlagPath, F_OK) == 0) ? 'D' : 'E';
-    (void)write_all_timeout(comp_fd, &reply, 1, 200);
+    uint8_t req[5] = {};
+    if (read_all_timeout(comp_fd, req, sizeof(req), 300) != IoResult::kOk || req[0] != 'H') return;
+    if (access(kDisableFlagPath, F_OK) == 0) {
+        char dis = 'D';
+        (void)write_all_timeout(comp_fd, &dis, 1, 200);
+        return;
+    }
+
+    uint32_t reported_pid = 0;
+    std::memcpy(&reported_pid, req + 1, sizeof(reported_pid));
+
+    /* Prefer kernel-endorsed SO_PEERCRED; fall back to validated reported_pid if
+       Zygisk proxies companion connections through a daemon-created socketpair. */
+    uint32_t ss_pid = 0;
+    struct ucred cred{};
+    socklen_t clen = sizeof(cred);
+    if (getsockopt(comp_fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 &&
+        cred.pid > 1 && is_app_process_pid(static_cast<uint32_t>(cred.pid))) {
+        ss_pid = static_cast<uint32_t>(cred.pid);
+    } else if (is_app_process_pid(reported_pid)) {
+        ss_pid = reported_pid;
+    }
+    if (ss_pid > 1) {
+        (void)push_ss_tgid_to_kernel(ss_pid);
+    }
+
+    char en = 'E';
+    (void)write_all_timeout(comp_fd, &en, 1, 200);
 }
 
 } // namespace

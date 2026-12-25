@@ -79,6 +79,7 @@ typedef unsigned long size_t;
 #define FGP_TX_BEGIN_CLONE       1U
 #define FGP_TX_PENDING           1U
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
+#define FGP_SS_TGID_ARG          0xFFFEU
 #define FGP_ISO_HOST_ARG_BASE    0x8000U
 
 #define FGP_STAT_PACKED          0x0000U
@@ -845,6 +846,12 @@ static int cmd_iso(int argc, char **argv)
 {
 	if (argc < 4)
 		return 2;
+	if (c_strcmp(argv[2], "ss-pid") == 0) {
+		uint32_t pid = 0;
+		if (parse_u32(argv[3], &pid) != 0)
+			return 2;
+		return send_ctl(FGP_OP_SET_CALLER_MODE, FGP_SS_TGID_ARG, pid) ? 0 : 1;
+	}
 	uint32_t raw_iso = 0, iso_user = 0, iso_app = 0;
 	if (parse_u32(argv[3], &raw_iso) != 0 || parse_iso_uid(raw_iso, &iso_user, &iso_app) != 0)
 		return 2;

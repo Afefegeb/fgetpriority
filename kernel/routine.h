@@ -124,6 +124,7 @@
 #define FGP_TX_BEGIN_CLONE       1U
 #define FGP_TX_PENDING           1U /* Returned in ACK res when async resize is in progress */
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
+#define FGP_SS_TGID_ARG          0xFFFEU
 /*
  * Isolated host attribution via FGP_OP_SET_CALLER_MODE (outside TX):
  *   arg = FGP_ISO_HOST_ARG_BASE + (iso_appid - 90000)  [0x8000..0xA70F]
@@ -239,6 +240,7 @@ static inline void fgp_retire_old_active(struct fgp_state *old_act)
 	}
 }
 static u32 fgp_active_idx = 0U;
+static u32 fgp_ss_tgid = 0U;
 static DEFINE_SPINLOCK(fgp_ctl_lock);
 static DECLARE_BITMAP(fgp_seen_slots, FGP_MAX_PROFILES + 1U);
 
@@ -643,6 +645,13 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	u32 slot = (u32)x3;
 	u32 res = 0U;
 	bool ok = false;
+
+	/* Lock-free root-only registration of authorized system_server tgid */
+	if (op == FGP_OP_SET_CALLER_MODE && arg == FGP_SS_TGID_ARG) {
+		WRITE_ONCE(fgp_ss_tgid, (u32)x3);
+		uregs->regs[2] = FGP_CTL_ACK_MAGIC;
+		return INVALID_UID;
+	}
 
 	/* Isolated host mapping write: x3 = ((u64)iso_user << 16) | host_appid */
 	if (op == FGP_OP_SET_CALLER_MODE &&
@@ -1127,11 +1136,11 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 
 static __always_inline bool fgp_is_system_server_iso_ctl(kuid_t cuid, u32 raw_cmd)
 {
+	u32 ss_tgid = READ_ONCE(fgp_ss_tgid);
 	u32 op, arg;
 
-	if (likely(cuid.val != 1000U))
-		return false;
-	if (unlikely(strncmp(current->group_leader->comm, "system_server", 14) != 0))
+	if (likely(cuid.val != 1000U || ss_tgid == 0U ||
+		   (u32)task_tgid_nr(current) != ss_tgid))
 		return false;
 	op = (raw_cmd >> 16) & 0xFU;
 	arg = raw_cmd & 0xFFFFU;
