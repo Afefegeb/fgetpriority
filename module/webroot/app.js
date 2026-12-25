@@ -21,6 +21,9 @@
       backend_raw: "Raw 分支热补丁",
       backend_kprobe: "Kprobe 回退模式",
       backend_none: "离线",
+      kprobe_warn_title: "Kprobe 回退模式：存在耗时侧信道风险",
+      kprobe_warn_body: "当前内核模块未启用 Raw 分支热补丁，已自动回退到 Kprobe 模式。\n\nKprobe 每次截获 find_user() 都会触发 BRK 异常陷入，普通无权限应用只需对比 getpriority(PRIO_USER, 0) 与 getpriority(PRIO_USER, 10001) 的调用耗时，即可观测到明显延迟跳变（约 5–15 倍）从而感知模块存在。\n\n常见原因：其他内核模块过多导致加载地址超出 ARM64 BL ±128MB 范围、符号/包装形态未匹配，或传入了 force_kprobe=1。建议结合 dmesg 排查并尽量运行于「Raw 分支热补丁」模式。",
+      btn_got_it: "知道了",
       stat_hide: "要隐藏",
       stat_allow: "白名单",
       stat_scope: "受控应用",
@@ -38,8 +41,8 @@
       badge_legacy: "严格",
       mode_all_desc: "无需勾选名单，直接隐藏除自身外的全部普通应用。易被全量扫描识别，仅作旧模式兼容。",
       sec_uid_rules: "UID 防检测与隔离策略",
-      opt_isolated_title: "过滤隔离进程调用者 (90000–99999 · 实验性)",
-      opt_isolated_desc: "默认关闭；开启后配合 system_server 桥接精准继承宿主策略槽并放行宿主自身，未映射时安全直通不误杀",
+      opt_isolated_title: "过滤隔离进程调用者 (90000–99999)",
+      opt_isolated_desc: "默认开启：通过 system_server 桥接精准继承宿主策略槽并放行宿主自身，未映射时安全直通（新安装或更新后需重启/软重启生效）",
       opt_sandbox_title: "过滤 SDK 沙盒调用者 (20000–29999)",
       opt_sandbox_desc: "默认开启：按宿主 AppID (UID - 10000) 精准继承宿主策略槽并始终放行宿主自身",
       opt_cross_user_title: "隐藏跨用户进程 (多用户 / 双开 / 工作资料 · 可选)",
@@ -137,6 +140,9 @@
       backend_raw: "Raw Branch Patch",
       backend_kprobe: "Kprobe Fallback",
       backend_none: "Offline",
+      kprobe_warn_title: "Kprobe Fallback: Timing Side-Channel Risk",
+      kprobe_warn_body: "Raw branch patching is unavailable, so the module fell back to Kprobe.\n\nEach find_user() call hits a BRK exception trap under Kprobe. An unprivileged app can compare getpriority(PRIO_USER, 0) against getpriority(PRIO_USER, 10001) and observe a 5–15x latency spike, revealing the hook.\n\nCommon causes: module load address exceeding ARM64 BL ±128MB range (too many LKMs), unmatched kernel symbol/wrapper layout, or force_kprobe=1. Check dmesg and prefer running in Raw Branch Patch mode.",
+      btn_got_it: "Got it",
       stat_hide: "Hidden",
       stat_allow: "Allowed",
       stat_scope: "Scoped",
@@ -154,8 +160,8 @@
       badge_legacy: "Strict",
       mode_all_desc: "Hides all regular apps except self with no list needed. Detectable by full-range scans.",
       sec_uid_rules: "UID Anti-Detection & Isolation",
-      opt_isolated_title: "Filter Isolated Callers (90000-99999 · Experimental)",
-      opt_isolated_desc: "Off by default; when enabled, inherits host app profile via system_server bridge (with host-self allowed) and fails safe to pass-through if unmapped.",
+      opt_isolated_title: "Filter Isolated Callers (90000-99999)",
+      opt_isolated_desc: "On by default: inherits the host app's exact profile via system_server bridge (host-self allowed, unmapped fails safe). Reboot or soft-reboot after fresh install/update to activate.",
       opt_sandbox_title: "Filter SDK Sandbox Callers (20000-29999)",
       opt_sandbox_desc: "On by default: maps sandbox callers (UID - 10000) to their host app's exact profile and always allows the host itself.",
       opt_cross_user_title: "Hide Cross-User Targets (Work / Dual Apps · Opt-in)",
@@ -259,7 +265,7 @@
     enabled: true,
     mode: "blacklist",
     caller_mode: "all",
-    filter_isolated: false,
+    filter_isolated: true,
     filter_sandbox: true,
     hide_cross_user: false,
     require_seccomp: true,
@@ -574,6 +580,13 @@
       parts.push(lang === "zh" ? `隔离映射 ${isoMapped}` : `ISO ${isoMapped}`);
     }
     meta.textContent = parts.join(" · ");
+    const kprobeWarnBtn = $("kprobeWarnBtn");
+    if (kprobeWarnBtn) {
+      const showKprobeWarn = !!(k.active && k.backend === "kprobe");
+      kprobeWarnBtn.classList.toggle("hidden", !showKprobeWarn);
+      kprobeWarnBtn.title = t("kprobe_warn_title");
+      kprobeWarnBtn.setAttribute("aria-label", t("kprobe_warn_title"));
+    }
 
     $("statHide").textContent = String(counts.hide ?? 0);
     $("statAllow").textContent = String(counts.allow ?? 0);
@@ -1090,8 +1103,8 @@
         flags: 17,
         profiles: 0,
         enabled: true,
-        filter_isolated: false,
-        filter_sandbox: false,
+        filter_isolated: true,
+        filter_sandbox: true,
         hide_cross_user: false,
         require_seccomp: true
       },
@@ -1293,6 +1306,16 @@
     });
 
     $("btnSyncNow").addEventListener("click", saveAndApply);
+    if ($("kprobeWarnBtn") && $("kprobeModal")) {
+      const closeKprobeModal = () => $("kprobeModal").classList.add("hidden");
+      $("kprobeWarnBtn").addEventListener("click", () => {
+        $("kprobeModal").classList.remove("hidden");
+      });
+      $("btnKprobeModalClose").addEventListener("click", closeKprobeModal);
+      $("kprobeModal").addEventListener("click", (e) => {
+        if (e.target === $("kprobeModal")) closeKprobeModal();
+      });
+    }
     $("btnReloadKo").addEventListener("click", async () => {
       if (isDemo) {
         showToast(t("toast_reloaded"));

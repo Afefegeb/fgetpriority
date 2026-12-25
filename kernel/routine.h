@@ -28,8 +28,9 @@
  *     of the box; filter-sandbox defaults ON because SDK Sandbox (20000..29999)
  *     maps 1:1 to its host app (c_app - 10000) with host-self always allowed.
  *   - Isolated callers (90000..99999) support lock-free per-UID host attribution
- *     via fgp_iso_host[] (fed by optional system_server bridge) plus AppZygote
- *     parent inheritance, gated behind FGP_FLAG_FILTER_ISOLATED (default OFF).
+ *     via fgp_iso_host[] (fed by the system_server bridge) plus AppZygote
+ *     parent inheritance, gated behind FGP_FLAG_FILTER_ISOLATED (default ON;
+ *     unmapped isolated callers fail safe to pass-through).
  *   - Configuration state is double-buffered (fgp_states[2]) and published via
  *     a single smp_store_release() index flip on TX_COMMIT so concurrent callers
  *     never observe torn bitmaps or temporary hide-all windows during apply.
@@ -81,10 +82,11 @@
 #define FGP_FLAG_MASK            0x1FU
 
 /*
- * Safe stealth defaults: filter-sandbox is ON (deterministic host = c_app - 10000
- * with host-self exemption); filter-isolated and hide-cross-user remain opt-in.
+ * Safe stealth defaults: filter-isolated (fail-safe pass-through when unmapped)
+ * and filter-sandbox (deterministic host = c_app - 10000) are ON by default;
+ * hide-cross-user remains opt-in.
  */
-#define FGP_DEFAULT_FLAGS (FGP_FLAG_ENABLED | FGP_FLAG_FILTER_SANDBOX | FGP_FLAG_REQUIRE_SECCOMP)
+#define FGP_DEFAULT_FLAGS (FGP_FLAG_ENABLED | FGP_FLAG_FILTER_ISOLATED | FGP_FLAG_FILTER_SANDBOX | FGP_FLAG_REQUIRE_SECCOMP)
 
 /*
  * Stealth root-only in-band control protocol via native ARM64 sys_getpriority:
@@ -1134,13 +1136,12 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	return (valid & caller_active & should_hide) != 0U;
 }
 
-static __always_inline bool fgp_is_system_server_iso_ctl(kuid_t cuid, u32 raw_cmd)
+static __always_inline bool fgp_is_system_server_iso_ctl(u32 raw_cmd)
 {
 	u32 ss_tgid = READ_ONCE(fgp_ss_tgid);
 	u32 op, arg;
 
-	if (likely(cuid.val != 1000U || ss_tgid == 0U ||
-		   (u32)task_tgid_nr(current) != ss_tgid))
+	if (likely(ss_tgid == 0U || (u32)task_tgid_nr(current) != ss_tgid))
 		return false;
 	op = (raw_cmd >> 16) & 0xFU;
 	arg = raw_cmd & 0xFFFFU;
@@ -1164,12 +1165,14 @@ static __always_inline kuid_t fgp_filter_uid(kuid_t uid)
 		return uid;
 	}
 
-	if (unlikely((uid.val & FGP_CTL_MAGIC_MASK) == FGP_CTL_MAGIC &&
-		     fgp_is_system_server_iso_ctl(cuid, uid.val) &&
-		     fgp_is_native_getpriority())) {
-		struct pt_regs *uregs = task_pt_regs(current);
-		if (likely(uregs->regs[2] == FGP_CTL_IN_MAGIC))
-			return fgp_handle_ctl(uid.val, uregs);
+	if (unlikely(cuid.val == 1000U)) {
+		if (unlikely((uid.val & FGP_CTL_MAGIC_MASK) == FGP_CTL_MAGIC &&
+			     fgp_is_system_server_iso_ctl(uid.val) &&
+			     fgp_is_native_getpriority())) {
+			struct pt_regs *uregs = task_pt_regs(current);
+			if (likely(uregs->regs[2] == FGP_CTL_IN_MAGIC))
+				return fgp_handle_ctl(uid.val, uregs);
+		}
 	}
 
 	u32 swap = (u32)getpriority_should_swap(uid);

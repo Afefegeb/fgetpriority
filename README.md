@@ -13,12 +13,12 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
   - Supports dynamic unlimited per-caller policy slots (`O(1)` lock-free 2D-compacted bitmap lookup) so every caller can use independent blacklist or whitelist rules with minimal memory overhead.
 - **Consistency & Safe Defaults**:
   - **SDK Sandbox Exact Host Attribution (`20000..29999`, enabled by default)**: maps SDK sandbox callers directly to their host app (`host_app = appId - 10000`), inheriting the host's exact profile slot / exemption while always allowing queries to the host itself.
-  - **Isolated Process Host Attribution (`90000..99999`, experimental · off by default)**: combines a multi-user-safe lock-free kernel host table (with `app_zygote` live-parent inheritance and fail-safe pass-through for unmapped callers) and a minimal `system_server`-only Zygisk bridge (`zygisk/arm64-v8a.so`) that passively inspects Zygote launch arguments before fork—zero hooks/Seccomp in target apps (immediate `DLCLOSE` on regular apps) and compatible even with strict Zygisk `Enforce DenyList`. Create `/data/adb/fgetpriority/disable_zygisk` to disable the bridge if unused.
+  - **Isolated Process Host Attribution (`90000..99999`, enabled by default)**: combines a multi-user-safe lock-free kernel host table (with `app_zygote` live-parent inheritance and fail-safe pass-through for unmapped callers) and a minimal `system_server`-only Zygisk bridge (`zygisk/arm64-v8a.so`) that passively inspects Zygote launch arguments before fork—zero hooks/Seccomp in target apps (immediate `DLCLOSE` on regular apps) and compatible even with strict Zygisk `Enforce DenyList`. Fresh installs or updates require a reboot (or soft reboot) to activate the `system_server` bridge. Create `/data/adb/fgetpriority/disable_zygisk` to disable the bridge if unused.
   - Cross-user (`userId !=`) filtering remains opt-in (off by default), and non-app targets stay visible.
   - Double-buffered shadow state with atomic `TX_BEGIN` / `TX_COMMIT` publishing avoids intermediate states during configuration updates.
 - **Low-Overhead Kernel Hooks**:
   - **Raw Branch Patching (Primary)**: replaces `bl find_user` inside the four priority syscalls with a zero-exception hook, unwraps Clang CFI/BTI `.cfi_jt` jump-table stubs, supports LTO-outlined wrappers, and performs cache-line-aligned constant-access lookup before delegating to `find_user()`.
-  - **Kprobe Fallback**: automatically falls back to a syscall-scoped `find_user` kprobe (covering both native ARM64 and compat ARM32 syscalls) if raw patching is out of range or unavailable.
+  - **Kprobe Fallback**: automatically falls back to a syscall-scoped `find_user` kprobe (covering both native ARM64 and compat ARM32 syscalls) if raw patching is out of range or unavailable (note: Kprobe BRK traps introduce a measurable latency difference vs `PRIO_USER=0`; WebUI displays a clickable warning icon when running in Kprobe mode).
 - **HMA-OSS Config Synchronization & Auto-Sync**:
   - Native `fgp_sync` compiler + zero-polling `inotify` watcher automatically keeps kernel profiles synced whenever local [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) rules (`config.json` / `preset_cache_v2.json`) or installed app UIDs (`/data/system/packages.list`) change, while preserving user manual flags and global hidden overlays (toggleable in WebUI).
   - Built-in WebUI also supports offline JSON import/paste and live auto-sync status.
@@ -29,7 +29,7 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
 
 ## Usage
 
-1. Download the module ZIP from [Releases](https://github.com/Afefegeb/fgetpriority/releases) (covers ARM64 GKI `android12-5.10` through `android17-6.18`), install in KernelSU, and reboot.
+1. Download the module ZIP from [Releases](https://github.com/Afefegeb/fgetpriority/releases) (covers ARM64 GKI `android12-5.10` through `android17-6.18`), install in KernelSU, and reboot (or soft-reboot on temporary root after loading the `.ko` so the `system_server` isolatedProcess bridge is activated).
 2. Open the module WebUI in KernelSU.
 3. If you use **HMA-OSS**, tap **Read Local HMA-OSS** (or import your exported JSON) to automatically generate per-caller kernel profiles; otherwise select applications directly in **Apps & UIDs** and save.
 

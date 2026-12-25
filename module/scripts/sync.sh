@@ -144,7 +144,7 @@ print_default_config() {
 enabled=1
 mode=blacklist
 caller_mode=all
-filter_isolated=0
+filter_isolated=1
 filter_sandbox=1
 hide_cross_user=0
 require_seccomp=1
@@ -210,7 +210,7 @@ compile_and_apply() {
 	enabled=1
 	mode="blacklist"
 	caller_mode="all"
-	filter_isolated=0
+	filter_isolated=1
 	filter_sandbox=1
 	hide_cross_user=0
 	require_seccomp=1

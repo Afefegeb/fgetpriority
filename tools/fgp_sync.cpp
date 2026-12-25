@@ -942,7 +942,7 @@ struct FgpConfig {
     bool enabled = true;
     std::string mode = "blacklist";
     std::string caller_mode = "all";
-    bool filter_isolated = false;
+    bool filter_isolated = true;
     bool filter_sandbox = true;
     bool hide_cross_user = false;
     bool require_seccomp = true;

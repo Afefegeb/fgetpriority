@@ -58,7 +58,16 @@
               <span id="statusDot" class="status-dot offline"></span>
               <div>
                 <div id="statusTitle" class="hero-title" data-i18n="status_checking">正在检测内核状态...</div>
-                <div id="statusMeta" class="hero-meta">--</div>
+                <div class="hero-meta-row">
+                  <div id="statusMeta" class="hero-meta">--</div>
+                  <button id="kprobeWarnBtn" class="kprobe-warn-btn hidden" type="button" aria-label="Kprobe side-channel notice" title="Kprobe side-channel notice">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+                      <line x1="12" y1="9" x2="12" y2="13"/>
+                      <line x1="12" y1="17" x2="12.01" y2="17"/>
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
             <label class="switch" aria-label="Master enable">
@@ -185,22 +194,22 @@
         <div class="card list-card">
           <div class="toggle-row">
             <div class="toggle-info">
-              <div class="toggle-title" data-i18n="opt_isolated_title">过滤隔离进程调用者 (90000–99999 · 可选)</div>
-              <div class="toggle-desc" data-i18n="opt_isolated_desc">默认关闭以防 isolatedProcess 反查宿主应用金丝雀；仅在隐藏优先于隐蔽性时按需开启</div>
+              <div class="toggle-title" data-i18n="opt_isolated_title">过滤隔离进程调用者 (90000–99999)</div>
+              <div class="toggle-desc" data-i18n="opt_isolated_desc">默认开启：通过 system_server 桥接精准继承宿主策略槽并放行宿主自身，未映射时安全直通（新安装/更新后需重启或软重启生效）</div>
             </div>
             <label class="switch">
-              <input type="checkbox" id="optFilterIsolated" />
+              <input type="checkbox" id="optFilterIsolated" checked />
               <span class="slider"></span>
             </label>
           </div>
 
           <div class="toggle-row">
             <div class="toggle-info">
-              <div class="toggle-title" data-i18n="opt_sandbox_title">过滤 SDK 沙盒调用者 (20000–29999 · 可选)</div>
-              <div class="toggle-desc" data-i18n="opt_sandbox_desc">默认关闭以避免 SDK 沙盒与宿主策略不一致，按需开启</div>
+              <div class="toggle-title" data-i18n="opt_sandbox_title">过滤 SDK 沙盒调用者 (20000–29999)</div>
+              <div class="toggle-desc" data-i18n="opt_sandbox_desc">默认开启：按宿主 AppID (UID - 10000) 精准继承宿主策略槽并始终放行宿主自身</div>
             </div>
             <label class="switch">
-              <input type="checkbox" id="optFilterSandbox" />
+              <input type="checkbox" id="optFilterSandbox" checked />
               <span class="slider"></span>
             </label>
           </div>
@@ -374,6 +383,26 @@
       <div class="save-bar-actions">
         <button id="btnDiscard" class="btn-mini btn-ghost-sm" type="button" data-i18n="btn_discard">放弃</button>
         <button id="btnSaveApply" class="btn-mini btn-primary-sm" type="button" data-i18n="btn_save_apply">保存并生效</button>
+      </div>
+    </div>
+
+    <!-- Kprobe Side-Channel Info Modal -->
+    <div id="kprobeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="kprobeModalTitle">
+      <div class="modal-sheet">
+        <div class="modal-head">
+          <span class="modal-warn-badge" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+              <line x1="12" y1="9" x2="12" y2="13"/>
+              <line x1="12" y1="17" x2="12.01" y2="17"/>
+            </svg>
+          </span>
+          <h3 id="kprobeModalTitle" class="modal-title" data-i18n="kprobe_warn_title">Kprobe 回退模式：存在耗时侧信道风险</h3>
+        </div>
+        <p id="kprobeModalBody" class="modal-body" data-i18n="kprobe_warn_body"></p>
+        <div class="modal-foot">
+          <button id="btnKprobeModalClose" class="btn-mini btn-primary-sm" type="button" data-i18n="btn_got_it">知道了</button>
+        </div>
       </div>
     </div>
 
