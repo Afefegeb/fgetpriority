@@ -300,17 +300,16 @@ html, body {
   box-shadow: 0 0 0 4px var(--red-soft);
 }
 
+.hero-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .hero-title {
   font-size: 15px;
   font-weight: 700;
   color: var(--text-primary);
-}
-
-.hero-meta-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
 }
 
 .hero-meta {
