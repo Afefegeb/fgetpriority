@@ -38,6 +38,7 @@ Experimental / best-effort ARM64 **KernelPatch Module (`.kpm`)** backend for **n
 ### 注意事项
 - **4.19 / 5.4 / 5.10+ 内核（`>= 4.17`）**：原生使用 `pt_regs` syscall wrapper，兼容性最好。
 - **4.9 / 4.14 等 `< 4.17` 老内核**：通过 KernelPatch `_task_pt_reg()` 定位栈顶 `pt_regs` 并执行三重魔数自检；若遇到极端魔改栈布局导致自检拒绝，则带内控制会安全失败而非写坏栈。
+- **AppZygote（`90000..98999`）归属**：因 KernelPatch 不导出 `task_struct.real_parent` 偏移，KPM 侧依赖模块自带的 Zygisk `system_server` 桥进行登记（未映射时自动安全直通）。
 - 避免将 `.kpm` 长期留在 `/sdcard/` 等公共存储目录，嵌入/加载完成后建议删除下载副本。
 
 ---

@@ -232,21 +232,6 @@ static inline bool fgp_bm_test(const u64 *bm, u32 bit)
 	return (bm[bit >> 6] & (1ULL << (bit & 63U))) != 0ULL;
 }
 
-static volatile u32 fgp_ctl_lock_word = 0U;
-
-static inline void fgp_lock_ctl(void)
-{
-	while (__atomic_exchange_n(&fgp_ctl_lock_word, 1U, __ATOMIC_ACQUIRE) != 0U) {
-		while (__atomic_load_n(&fgp_ctl_lock_word, __ATOMIC_RELAXED) != 0U)
-			FGP_ARCH_YIELD();
-	}
-}
-
-static inline void fgp_unlock_ctl(void)
-{
-	__atomic_store_n(&fgp_ctl_lock_word, 0U, __ATOMIC_RELEASE);
-}
-
 /* =========================================================================
  * Dynamically resolved kernel functions (resolved at init via kallsyms)
  * ========================================================================= */
@@ -254,6 +239,8 @@ static inline void fgp_unlock_ctl(void)
 typedef void *(*fgp_vmalloc_fn)(unsigned long size);
 typedef void (*fgp_vfree_fn)(const void *addr);
 typedef void (*fgp_void_fn)(void);
+typedef int (*fgp_cond_resched_fn)(void);
+typedef void (*fgp_msleep_fn)(unsigned int msecs);
 typedef pid_t (*fgp_task_pid_nr_ns_fn)(struct task_struct *task, int type, void *ns);
 
 static fgp_vmalloc_fn k_vmalloc = NULL;
@@ -261,10 +248,48 @@ static fgp_vfree_fn k_vfree = NULL;
 static fgp_void_fn k_rcu_read_lock = NULL;
 static fgp_void_fn k_rcu_read_unlock = NULL;
 static fgp_void_fn k_synchronize_rcu = NULL;
+static fgp_cond_resched_fn k_cond_resched = NULL;
 #ifndef FGP_KPM_HOST_TEST
+static fgp_msleep_fn k_msleep = NULL;
 static fgp_task_pid_nr_ns_fn k_task_pid_nr_ns = NULL;
 #endif
 static bool k_use_kernel_rcu = false;
+
+static volatile u32 fgp_ctl_lock_word = 0U;
+static volatile u32 fgp_iso_lock_word = 0U;
+
+static inline void fgp_sleepable_relax(u32 *spins)
+{
+	if (++(*spins) < 64U) {
+		FGP_ARCH_YIELD();
+	} else {
+		*spins = 0U;
+		if (k_cond_resched)
+			(void)k_cond_resched();
+		else
+			FGP_ARCH_YIELD();
+	}
+}
+
+static inline void fgp_lock_word(volatile u32 *word)
+{
+	u32 spins = 0U;
+
+	while (__atomic_exchange_n(word, 1U, __ATOMIC_ACQUIRE) != 0U) {
+		while (__atomic_load_n(word, __ATOMIC_RELAXED) != 0U)
+			fgp_sleepable_relax(&spins);
+	}
+}
+
+static inline void fgp_unlock_word(volatile u32 *word)
+{
+	__atomic_store_n(word, 0U, __ATOMIC_RELEASE);
+}
+
+static inline void fgp_lock_ctl(void) { fgp_lock_word(&fgp_ctl_lock_word); }
+static inline void fgp_unlock_ctl(void) { fgp_unlock_word(&fgp_ctl_lock_word); }
+static inline void fgp_lock_iso(void) { fgp_lock_word(&fgp_iso_lock_word); }
+static inline void fgp_unlock_iso(void) { fgp_unlock_word(&fgp_iso_lock_word); }
 
 /* =========================================================================
  * Double-buffered 2D-compacted UID policy state
@@ -375,8 +400,9 @@ static void fgp_free_core_tables(void)
 
 	if (fgp_states) {
 		for (i = 0U; i < 2U; i++) {
+			u32 spins = 0U;
 			while (__atomic_load_n(&fgp_states[i].readers, __ATOMIC_ACQUIRE) != 0U)
-				FGP_ARCH_YIELD();
+				fgp_sleepable_relax(&spins);
 			if (fgp_states[i].words_cap > 0U) {
 				k_vfree(fgp_states[i].words);
 				fgp_states[i].words = fgp_zero_word;
@@ -443,8 +469,9 @@ static void fgp_wait_grace_period(struct fgp_state *retired)
 	if (k_use_kernel_rcu && k_synchronize_rcu) {
 		k_synchronize_rcu();
 	} else {
+		u32 spins = 0U;
 		while (__atomic_load_n(&retired->readers, __ATOMIC_ACQUIRE) != 0U)
-			FGP_ARCH_YIELD();
+			fgp_sleepable_relax(&spins);
 	}
 }
 
@@ -500,7 +527,7 @@ static __always_inline u32 fgp_iso_table_get(u32 iso_user, u32 iso_app)
 
 static void fgp_iso_table_set(u32 iso_user, u32 iso_app, u32 host_app)
 {
-	fgp_lock_ctl();
+	fgp_lock_iso();
 	if (likely(iso_user == 0U)) {
 		u32 idx = iso_app - MIN_ISOLATED_PROCESS_UID;
 		u16 prev = fgp_iso_host[idx];
@@ -509,7 +536,7 @@ static void fgp_iso_table_set(u32 iso_user, u32 iso_app, u32 host_app)
 			WRITE_ONCE(fgp_iso_mapped_cnt, fgp_iso_mapped_cnt + 1U);
 		else if (prev != 0U && host_app == 0U && fgp_iso_mapped_cnt > 0U)
 			WRITE_ONCE(fgp_iso_mapped_cnt, fgp_iso_mapped_cnt - 1U);
-		fgp_unlock_ctl();
+		fgp_unlock_iso();
 		return;
 	}
 
@@ -523,7 +550,7 @@ static void fgp_iso_table_set(u32 iso_user, u32 iso_app, u32 host_app)
 			WRITE_ONCE(fgp_iso_non0[i], packed);
 			if (host_app == 0U && fgp_iso_mapped_cnt > 0U)
 				WRITE_ONCE(fgp_iso_mapped_cnt, fgp_iso_mapped_cnt - 1U);
-			fgp_unlock_ctl();
+			fgp_unlock_iso();
 			return;
 		}
 		if (ent == 0ULL && empty == FGP_ISO_NON0_MAX)
@@ -536,7 +563,7 @@ static void fgp_iso_table_set(u32 iso_user, u32 iso_app, u32 host_app)
 		if ((old & 0xFFFFU) == 0U)
 			WRITE_ONCE(fgp_iso_mapped_cnt, fgp_iso_mapped_cnt + 1U);
 	}
-	fgp_unlock_ctl();
+	fgp_unlock_iso();
 }
 
 static inline u32 fgp_target_get_or_alloc(struct fgp_state *st, u32 idx)
@@ -815,6 +842,44 @@ err_alloc:
 	return -ENOMEM;
 }
 
+static void fgp_copy_state_contents(struct fgp_state *shd, const struct fgp_state *act,
+				    u32 clone_slots, u32 clone_words)
+{
+	u32 need_slots = clone_slots + 1U;
+	u32 need_words = need_slots * clone_words;
+	u32 s;
+
+	shd->caller_mode = act->caller_mode;
+	shd->flags = act->flags;
+	shd->active_profiles = act->active_profiles;
+	shd->num_slots = clone_slots;
+	shd->stride_words = clone_words;
+	shd->next_target = (act->next_target > 0U) ? act->next_target : 1U;
+	fgp_memcpy(shd->target_map, act->target_map, sizeof(shd->target_map));
+	fgp_memcpy(shd->caller_scope_appids, act->caller_scope_appids, sizeof(shd->caller_scope_appids));
+	fgp_memcpy(shd->caller_exempt_appids, act->caller_exempt_appids, sizeof(shd->caller_exempt_appids));
+	fgp_memcpy(shd->caller_profile, act->caller_profile, sizeof(shd->caller_profile));
+	fgp_memcpy(shd->caller_eff, act->caller_eff, sizeof(shd->caller_eff));
+
+	if (clone_words > 0U) {
+		fgp_memset(shd->words, 0, (size_t)need_words * sizeof(struct fgp_bm_word));
+		fgp_memset(shd->slot_mode, 0, (size_t)need_slots);
+		for (s = 0U; s <= act->num_slots && s <= clone_slots; s++) {
+			shd->slot_mode[s] = act->slot_mode[s];
+			if (act->stride_words > 0U) {
+				u32 copy_w = (act->stride_words <= clone_words) ? act->stride_words : clone_words;
+				fgp_memcpy(&shd->words[s * clone_words],
+					   &act->words[s * act->stride_words],
+					   (size_t)copy_w * sizeof(struct fgp_bm_word));
+			}
+		}
+	} else if (shd->words_cap > 0U) {
+		shd->words[0].hidden = 0ULL;
+		shd->words[0].allow = 0ULL;
+		shd->slot_mode[0] = act->slot_mode[0];
+	}
+}
+
 /* =========================================================================
  * Stealth In-Band Control Protocol Handler (exact v4 semantics)
  * ========================================================================= */
@@ -973,7 +1038,6 @@ static __noinline u64 fgp_handle_ctl(u32 cmd, u64 x3)
 			u32 need_words = need_slots * clone_words;
 
 			if (fgp_prepare_shadow_sync(shd_idx, need_slots, need_words) == 0) {
-				u32 s;
 				/* Re-fetch active in case anything changed while unlocked */
 				act = &fgp_states[fgp_active_idx & 1U];
 				shd = &fgp_states[shd_idx];
@@ -981,29 +1045,7 @@ static __noinline u64 fgp_handle_ctl(u32 cmd, u64 x3)
 				    shd->slots_cap < need_slots || shd->words_cap < need_words)
 					break;
 
-				shd->caller_mode = act->caller_mode;
-				shd->flags = act->flags;
-				shd->active_profiles = act->active_profiles;
-				shd->num_slots = clone_slots;
-				shd->stride_words = clone_words;
-				shd->next_target = (act->next_target > 0U) ? act->next_target : 1U;
-				fgp_memcpy(shd->target_map, act->target_map, sizeof(shd->target_map));
-				fgp_memcpy(shd->caller_scope_appids, act->caller_scope_appids, sizeof(shd->caller_scope_appids));
-				fgp_memcpy(shd->caller_exempt_appids, act->caller_exempt_appids, sizeof(shd->caller_exempt_appids));
-				fgp_memcpy(shd->caller_profile, act->caller_profile, sizeof(shd->caller_profile));
-				fgp_memcpy(shd->caller_eff, act->caller_eff, sizeof(shd->caller_eff));
-
-				fgp_memset(shd->words, 0, (size_t)need_words * sizeof(struct fgp_bm_word));
-				fgp_memset(shd->slot_mode, 0, (size_t)need_slots);
-				for (s = 0U; s <= act->num_slots && s <= clone_slots; s++) {
-					shd->slot_mode[s] = act->slot_mode[s];
-					if (act->stride_words > 0U) {
-						u32 copy_w = (act->stride_words <= clone_words) ? act->stride_words : clone_words;
-						fgp_memcpy(&shd->words[s * clone_words],
-							   &act->words[s * act->stride_words],
-							   (size_t)copy_w * sizeof(struct fgp_bm_word));
-					}
-				}
+				fgp_copy_state_contents(shd, act, clone_slots, clone_words);
 				ok = true;
 			}
 		}
@@ -1391,21 +1433,35 @@ static int fgp_buf_putu32(char *buf, int pos, int cap, u32 val)
 
 static void fgp_ctl0_set_enabled(bool enable)
 {
-	u64 r = fgp_handle_ctl(FGP_CTL_MAGIC | (FGP_OP_TX_BEGIN << 16) | FGP_TX_BEGIN_CLONE, 0ULL);
-	if ((r & 0xFFFFFFFF00000000ULL) != FGP_CTL_ACK_MAGIC || (u32)r != 0U)
+	fgp_lock_ctl();
+	if (fgp_resize_busy) {
+		fgp_unlock_ctl();
 		return;
+	}
 
-	const struct fgp_state *act = fgp_reader_enter();
-	u32 flags = act->flags;
-	fgp_reader_exit(act);
+	u32 act_idx = fgp_active_idx & 1U;
+	u32 shd_idx = act_idx ^ 1U;
+	struct fgp_state *act = &fgp_states[act_idx];
+	u32 clone_slots = act->num_slots;
+	u32 clone_words = act->stride_words;
+	u32 need_slots = clone_words ? (clone_slots + 1U) : 0U;
+	u32 need_words = clone_words ? (need_slots * clone_words) : 0U;
 
-	if (enable)
-		flags |= FGP_FLAG_ENABLED;
-	else
-		flags &= ~FGP_FLAG_ENABLED;
-
-	fgp_handle_ctl(FGP_CTL_MAGIC | (FGP_OP_SET_FLAGS << 16) | (flags & FGP_FLAG_MASK), 0ULL);
-	fgp_handle_ctl(FGP_CTL_MAGIC | (FGP_OP_TX_COMMIT << 16), 0ULL);
+	if (fgp_prepare_shadow_sync(shd_idx, need_slots, need_words) == 0) {
+		act = &fgp_states[fgp_active_idx & 1U];
+		struct fgp_state *shd = &fgp_states[shd_idx];
+		if (shd_idx != (fgp_active_idx & 1U) &&
+		    shd->slots_cap >= need_slots && shd->words_cap >= need_words) {
+			fgp_copy_state_contents(shd, act, clone_slots, clone_words);
+			if (enable)
+				shd->flags |= FGP_FLAG_ENABLED;
+			else
+				shd->flags &= ~FGP_FLAG_ENABLED;
+			WRITE_ONCE(act->rcu_safe, false);
+			smp_store_release(&fgp_active_idx, shd_idx);
+		}
+	}
+	fgp_unlock_ctl();
 }
 
 static long fgp_kpm_ctl0(const char *ctl_args, char *__user out_msg, int outlen)
@@ -1518,11 +1574,18 @@ static long fgp_kpm_init(const char *args, const char *event, void *__user reser
 	}
 
 	k_vmalloc = (fgp_vmalloc_fn)kallsyms_lookup_name("vmalloc");
+	if (!k_vmalloc)
+		k_vmalloc = (fgp_vmalloc_fn)kallsyms_lookup_name("vmalloc_noprof");
 	k_vfree = (fgp_vfree_fn)kallsyms_lookup_name("vfree");
 	if (!k_vmalloc || !k_vfree) {
 		pr_err("failed to resolve vmalloc/vfree\n");
 		return -ENOENT;
 	}
+
+	k_cond_resched = (fgp_cond_resched_fn)kallsyms_lookup_name("__cond_resched");
+	if (!k_cond_resched)
+		k_cond_resched = (fgp_cond_resched_fn)kallsyms_lookup_name("_cond_resched");
+	k_msleep = (fgp_msleep_fn)kallsyms_lookup_name("msleep");
 
 	if (fgp_alloc_core_tables() != 0) {
 		pr_err("failed to allocate state tables\n");
@@ -1588,17 +1651,25 @@ static long fgp_kpm_init(const char *args, const char *event, void *__user reser
 
 static long fgp_kpm_exit(void *__user reserved)
 {
+	u32 spins = 0U;
 	(void)reserved;
 
 	fgp_unhook_all();
 
-	/* Wait for any active syscall callback or resize to finish before freeing */
+	/*
+	 * KP's hook transit re-checks states[i] == READY before invoking afters[i],
+	 * so threads inside the origin syscall will skip fgp_restore_arg1_after once
+	 * unhooked. Wait for RCU grace period, in-flight callbacks, any active resize,
+	 * and a short sleep to cover the narrow states[i]->blr window in KP transit.
+	 */
 	if (k_synchronize_rcu)
 		k_synchronize_rcu();
 	while (__atomic_load_n(&fgp_inflight, __ATOMIC_ACQUIRE) != 0U)
-		FGP_ARCH_YIELD();
+		fgp_sleepable_relax(&spins);
 	while (READ_ONCE(fgp_resize_busy))
-		FGP_ARCH_YIELD();
+		fgp_sleepable_relax(&spins);
+	if (k_msleep)
+		k_msleep(50U);
 
 	fgp_free_core_tables();
 
