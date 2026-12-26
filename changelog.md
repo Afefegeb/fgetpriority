@@ -1,3 +1,25 @@
+## v0.1.8 (versionCode 13)
+
+### 中文说明
+- **YukiZygisk 完整兼容修复（ZN + YukiZygisk 双端实机验证通过）**：
+  - 将 `system_server` PLT Hook 改为逐符号独立 `pltHookCommit()`，并仅在未命中 Android 12–16 的 `SendFileDescriptorVector(borrowed_fd)` 时才探测 Android 10–11 遗留符号，避免 YukiZygisk `YukiPLT` 因缺失可选符号而整库回滚 `libandroid_runtime.so`
+- **默认开启 `isolatedProcess` 隔离进程防护并移除「实验性」标签**：
+  - 内核默认标志（`FGP_DEFAULT_FLAGS`）、`fgp_sync`、`sync.sh` 与 WebUI 默认配置全部统一为 `filter_isolated=1`（未映射隔离进程仍安全直通；首次安装或更新后需重启或软重启以激活 `system_server` 桥接）
+- **WebUI Kprobe 回退侧信道提示**：
+  - 当内核后端回退至 `kprobe` 模式时，主状态栏标题右侧显示一枚可点击的琥珀色小警示图标，点击弹窗说明 Kprobe BRK 陷入带来的耗时侧信道风险与排查建议；`raw` 模式下完全隐藏，保持主界面简洁
+- **内核热路径侧信道细节收紧**：
+  - 将 `fgp_filter_uid()` 中的 `cuid.val == 1000U` 判断提到魔数检查最外层，普通 App 即使传入 `0xF690xxxx` 魔数也零额外分支
+
+### English
+- **Full YukiZygisk compatibility fix (verified live on both Zygisk-Next and YukiZygisk)**:
+  - Commit each `system_server` PLT hook individually and probe legacy Android 10–11 symbols only when `SendFileDescriptorVector(borrowed_fd)` is absent, preventing YukiZygisk's per-image `SymbolNotFound` rollback on `libandroid_runtime.so`
+- **Enable `isolatedProcess` filtering by default & remove Experimental label**:
+  - Align default `filter_isolated=1` across kernel `FGP_DEFAULT_FLAGS`, `fgp_sync`, `sync.sh`, WebUI, and READMEs (unmapped callers still fail safe to pass-through; fresh installs/updates require a reboot or soft reboot to activate the `system_server` bridge)
+- **WebUI clickable Kprobe side-channel warning icon**:
+  - Show a compact clickable amber warning icon next to the status title only when the kernel falls back to `kprobe`, opening a bilingual modal explaining the BRK timing side-channel risk and troubleshooting steps (hidden in `raw` mode)
+- **Kernel hot-path side-channel tightening**:
+  - Hoist `cuid.val == 1000U` outside the `FGP_CTL_MAGIC` bitmask check in `fgp_filter_uid()` so regular apps incur zero extra branch even when probing `0xF690xxxx`
+
 ## v0.1.7 (versionCode 12)
 
 ### 中文说明
