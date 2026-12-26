@@ -1111,44 +1111,53 @@ public:
         }
 
         /*
-         * Android 10-16 LocalSocketImpl JNI lives in libandroid_runtime.so (always
-         * uniquely mapped — unlike /system/lib64/libbase.so which is mapped twice
-         * across linker namespaces on Android 15 and triggers AmbiguousImage).
-         * Hook its direct PLT calls to socket_local_client_connect() and
-         * android::base::SendFileDescriptorVector() (both borrowed_fd and int ABIs;
-         * borrowed_fd is a single-int struct, AAPCS64-identical to int in w0).
+         * Commit each PLT hook individually so transactional per-image hookers
+         * (such as YukiZygisk's YukiPLT) never roll back an entire library when
+         * an optional/legacy symbol is absent (SymbolNotFound).
+         * Register standard Android 12-16 symbols first, and only probe legacy
+         * Android 10-11 symbols if SendFileDescriptorVector(borrowed_fd) wasn't found.
          */
-        api_->pltHookRegister(dev, ino, "socket_local_client_connect",
-                              reinterpret_cast<void *>(hook_socket_local_client_connect),
-                              reinterpret_cast<void **>(&g_orig_socket_local_client_connect));
-        api_->pltHookRegister(
+        auto try_plt_hook = [&](dev_t d, ino_t i, const char *sym, void *fn, void **orig) {
+            api_->pltHookRegister(d, i, sym, fn, orig);
+            (void)api_->pltHookCommit();
+        };
+
+        try_plt_hook(dev, ino, "socket_local_client_connect",
+                     reinterpret_cast<void *>(hook_socket_local_client_connect),
+                     reinterpret_cast<void **>(&g_orig_socket_local_client_connect));
+        try_plt_hook(
             dev, ino,
             "_ZN7android4base24SendFileDescriptorVectorENS0_11borrowed_fdEPKvmRKNSt3__16vectorIiNS4_9allocatorIiEEEE",
             reinterpret_cast<void *>(hook_send_fd_vec_bfd),
             reinterpret_cast<void **>(&g_orig_send_fd_vec_bfd));
-        api_->pltHookRegister(
-            dev, ino,
-            "_ZN7android4base24SendFileDescriptorVectorEiPKvmRKNSt3__16vectorIiNS3_9allocatorIiEEEE",
-            reinterpret_cast<void *>(hook_send_fd_vec_int),
-            reinterpret_cast<void **>(&g_orig_send_fd_vec_int));
+        try_plt_hook(dev, ino, "sendto", reinterpret_cast<void *>(hook_sendto),
+                     reinterpret_cast<void **>(&g_orig_sendto));
+        try_plt_hook(dev, ino, "connect", reinterpret_cast<void *>(hook_connect),
+                     reinterpret_cast<void **>(&g_orig_connect));
+        try_plt_hook(dev, ino, "close", reinterpret_cast<void *>(hook_close),
+                     reinterpret_cast<void **>(&g_orig_close));
+        try_plt_hook(dev, ino, "android_fdsan_close_with_tag",
+                     reinterpret_cast<void *>(hook_runtime_fdsan_close),
+                     reinterpret_cast<void **>(&g_orig_runtime_fdsan_close));
+        try_plt_hook(dev, ino, "write", reinterpret_cast<void *>(hook_write),
+                     reinterpret_cast<void **>(&g_orig_write));
+        try_plt_hook(dev, ino, "writev", reinterpret_cast<void *>(hook_writev),
+                     reinterpret_cast<void **>(&g_orig_writev));
 
-        api_->pltHookRegister(dev, ino, "connect", reinterpret_cast<void *>(hook_connect),
-                              reinterpret_cast<void **>(&g_orig_connect));
-        api_->pltHookRegister(dev, ino, "close", reinterpret_cast<void *>(hook_close),
-                              reinterpret_cast<void **>(&g_orig_close));
-        api_->pltHookRegister(dev, ino, "android_fdsan_close_with_tag",
-                              reinterpret_cast<void *>(hook_runtime_fdsan_close),
-                              reinterpret_cast<void **>(&g_orig_runtime_fdsan_close));
-        api_->pltHookRegister(dev, ino, "sendmsg", reinterpret_cast<void *>(hook_sendmsg),
-                              reinterpret_cast<void **>(&g_orig_sendmsg));
-        api_->pltHookRegister(dev, ino, "send", reinterpret_cast<void *>(hook_send),
-                              reinterpret_cast<void **>(&g_orig_send));
-        api_->pltHookRegister(dev, ino, "sendto", reinterpret_cast<void *>(hook_sendto),
-                              reinterpret_cast<void **>(&g_orig_sendto));
-        api_->pltHookRegister(dev, ino, "write", reinterpret_cast<void *>(hook_write),
-                              reinterpret_cast<void **>(&g_orig_write));
-        api_->pltHookRegister(dev, ino, "writev", reinterpret_cast<void *>(hook_writev),
-                              reinterpret_cast<void **>(&g_orig_writev));
+        /* Legacy Android 10-11 write paths: only probe if borrowed_fd overload wasn't found */
+        if (g_orig_send_fd_vec_bfd == nullptr) {
+            try_plt_hook(
+                dev, ino,
+                "_ZN7android4base24SendFileDescriptorVectorEiPKvmRKNSt3__16vectorIiNS3_9allocatorIiEEEE",
+                reinterpret_cast<void *>(hook_send_fd_vec_int),
+                reinterpret_cast<void **>(&g_orig_send_fd_vec_int));
+            if (g_orig_send_fd_vec_int == nullptr) {
+                try_plt_hook(dev, ino, "sendmsg", reinterpret_cast<void *>(hook_sendmsg),
+                             reinterpret_cast<void **>(&g_orig_sendmsg));
+                try_plt_hook(dev, ino, "send", reinterpret_cast<void *>(hook_send),
+                             reinterpret_cast<void **>(&g_orig_send));
+            }
+        }
 
         /* Also hook connect / close / android_fdsan_close_with_tag in libjavacore.so
          * for Os.connect() / Os.close(), ensuring reused FDs always refresh g_fd_class. */
@@ -1156,22 +1165,20 @@ public:
         ino_t jino = 0;
         if (find_lib_dev_ino("/libjavacore.so", &jdev, &jino) &&
             (jdev != dev || jino != ino)) {
-            api_->pltHookRegister(jdev, jino, "connect", reinterpret_cast<void *>(hook_javacore_connect),
-                                  reinterpret_cast<void **>(&g_orig_javacore_connect));
-            api_->pltHookRegister(jdev, jino, "close", reinterpret_cast<void *>(hook_javacore_close),
-                                  reinterpret_cast<void **>(&g_orig_javacore_close));
-            api_->pltHookRegister(jdev, jino, "android_fdsan_close_with_tag",
-                                  reinterpret_cast<void *>(hook_javacore_fdsan_close),
-                                  reinterpret_cast<void **>(&g_orig_javacore_fdsan_close));
+            try_plt_hook(jdev, jino, "connect", reinterpret_cast<void *>(hook_javacore_connect),
+                         reinterpret_cast<void **>(&g_orig_javacore_connect));
+            try_plt_hook(jdev, jino, "close", reinterpret_cast<void *>(hook_javacore_close),
+                         reinterpret_cast<void **>(&g_orig_javacore_close));
+            try_plt_hook(jdev, jino, "android_fdsan_close_with_tag",
+                         reinterpret_cast<void *>(hook_javacore_fdsan_close),
+                         reinterpret_cast<void **>(&g_orig_javacore_fdsan_close));
         }
 
         /*
          * IMPORTANT: Never call DLCLOSE_MODULE_LIBRARY after pltHookCommit(),
-         * even if pltHookCommit() returns false! Partial-commit implementations
-         * may leave earlier GOT entries live while failing a later one — dlclosing
-         * would unmap live hook code and crash system_server with SEGV_MAPERR.
+         * even if a commit returns false! Earlier GOT entries may already be live —
+         * dlclosing would unmap live hook code and crash system_server with SEGV_MAPERR.
          */
-        (void)api_->pltHookCommit();
         bool has_write_hook = (g_orig_send_fd_vec_bfd != nullptr) ||
                               (g_orig_send_fd_vec_int != nullptr) ||
                               (g_orig_sendmsg != nullptr) ||
