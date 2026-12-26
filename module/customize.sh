@@ -60,9 +60,10 @@ else
     break
   done
   ui_print "! No ko for $(uname -r) (KMI ${KMI:-unknown}). ko/ has: $(ls "$MODPATH/ko" | tr '\n' ' ')"
-  ui_print "! A build for another KMI will not load, and forcing it in can crash or bootloop the"
-  ui_print "! device. Build your own (kernel/README.md & kernel/build_ddk.sh) and report the device, its KMI and uname -r."
-  ui_print "! To try the closest build anyway, unsupported and at your own risk:"
+  ui_print "! On non-GKI kernels with KernelPatch (APatch / SukiSU-Ultra), download fgetpriority.kpm"
+  ui_print "!   from GitHub Actions (Build KPM) or build kpm/ (see kpm/README.md) and embed/load it in KPM tab."
+  ui_print "! Otherwise, build your own .ko (kernel/README.md & kernel/build_ddk.sh) or report your uname -r."
+  ui_print "! To try the closest GKI .ko anyway (unsupported, at your own risk):"
   ui_print "!   su -c 'mv $MODPATH/ko/fgetpriority.ko.try $MODPATH/ko/fgetpriority.ko && reboot'"
 fi
 
@@ -73,3 +74,6 @@ done
 [ -f "$MODPATH/bin/fgpctl" ] && chmod 0755 "$MODPATH/bin/fgpctl"
 [ -f "$MODPATH/bin/fgp_sync" ] && chmod 0755 "$MODPATH/bin/fgp_sync"
 [ -f "$MODPATH/ko/fgetpriority.ko" ] && chmod 0644 "$MODPATH/ko/fgetpriority.ko"
+if [ -z "$SRC" ] && [ -x "$MODPATH/bin/fgpctl" ] && "$MODPATH/bin/fgpctl" status 2>/dev/null | grep -q '"backend":"kpm"'; then
+  ui_print "- Detected active KernelPatch (KPM) driver; userspace/WebUI/Zygisk ready."
+fi

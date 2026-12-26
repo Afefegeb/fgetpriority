@@ -1,0 +1,87 @@
+name: Build KPM (non-GKI)
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'kpm/**'
+      - '.github/workflows/build-kpm.yaml'
+
+  workflow_dispatch:
+
+  pull_request:
+    paths:
+      - 'kpm/**'
+      - '.github/workflows/build-kpm.yaml'
+
+jobs:
+  build-kpm:
+    name: 'Build standalone ARM64 KernelPatch Module (.kpm)'
+    runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.event.head_commit.message, '[skip ci]') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Checkout KernelPatch headers
+        uses: actions/checkout@v7
+        with:
+          repository: bmax121/KernelPatch
+          ref: b9ce5cb9375f84da0150f2ff5bc4781d5f46a783
+          path: _kp
+
+      - name: Install ARM64 GCC toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Build and audit fgetpriority.kpm
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version=' module/module.prop | cut -f2 -d=)
+          KPM_VER="${VERSION#v}"
+
+          KP_DIR="$(pwd)/_kp"
+          make -C kpm clean
+          make -C kpm KP_DIR="$KP_DIR" TARGET_COMPILE=aarch64-linux-gnu- KPM_VERSION="$KPM_VER"
+
+          KPM="kpm/fgetpriority.kpm"
+          ls -lh "$KPM"
+          aarch64-linux-gnu-readelf -p .kpm.info "$KPM"
+
+          # Verify required KPM lifecycle sections exist
+          for sec in .kpm.info .kpm.init .kpm.exit .kpm.ctl0; do
+            if ! aarch64-linux-gnu-readelf -SW "$KPM" | grep -q " ${sec} "; then
+              echo "ERROR: missing required section ${sec}" >&2
+              exit 1
+            fi
+          done
+
+          # Verify .data stays 0 bytes (state tables stay out of KP's fixed kp_rox_mem pool)
+          DATA_SZ=$(aarch64-linux-gnu-readelf -SW "$KPM" | awk '{ sub(/^[[:space:]]*\[[[:space:]]*[0-9]+\][[:space:]]*/, ""); if ($1 == ".data") print $5 }')
+          if [ $((16#${DATA_SZ:-0})) -ne 0 ]; then
+            echo "ERROR: non-empty .data section (0x${DATA_SZ}); keep large tables in vmalloc" >&2
+            exit 1
+          fi
+
+          # Verify every undefined symbol is exported by KernelPatch
+          for sym in $(aarch64-linux-gnu-nm -u "$KPM" | awk '{print $2}'); do
+            if ! grep -rn "KP_EXPORT_SYMBOL(${sym})" "$KP_DIR/kernel/" >/dev/null 2>&1; then
+              echo "ERROR: undefined symbol '${sym}' is not in KP_EXPORT_SYMBOL!" >&2
+              exit 1
+            fi
+          done
+
+          # Verify zero FP/SIMD registers emitted in .text
+          if aarch64-linux-gnu-objdump -d "$KPM" | grep -E '\s[qvds][0-9]+([.,\]]|$)' >/dev/null; then
+            echo "ERROR: FP/SIMD register instruction found in .text!" >&2
+            exit 1
+          fi
+
+      - name: Upload KPM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          name: fgetpriority.kpm
+          path: kpm/fgetpriority.kpm
+          if-no-files-found: error

@@ -783,6 +783,8 @@ static int cmd_status(void)
 		backend = "raw";
 	else if (btype == 2U)
 		backend = "kprobe";
+	else if (btype == 3U)
+		backend = "kpm";
 
 	out_str("{\"active\":true,\"proto\":");
 	out_i64(FGP_PROTO_VERSION);

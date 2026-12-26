@@ -27,11 +27,20 @@
   - 通过静态无 libc 工具 `fgpctl` 经 root 寄存器协议下发配置，不创建任何 `/proc`、`/sys`、`/dev` 控制节点。
   - 内置类白色离线 KernelSU WebUI（`module/webroot/`），支持应用/UID 管理、规则模拟与 KernelSU 官方在线更新检测（`updateJson`）。
 
+## 内核版本支持情况
+
+| 内核类型 | 架构 | 支持级别 | 说明 |
+| --- | --- | --- | --- |
+| **GKI（`android12-5.10` ~ `android17-6.18`）** | ARM64 | 官方正式支持（Release 预编译 `.ko`） | 覆盖 `android12-5.10`、`android13-5.10`、`android13-5.15`、`android14-5.15`、`android14-6.1`、`android15-6.6`、`android16-6.12`、`android17-6.18` |
+| **自编内核 / 自定义 non-GKI** | ARM64 | 支持自编译 | 可参考 `kernel/README.md` 与 `kernel/build_ddk.sh` 编译 `.ko` 或直接 built-in 编入内核 |
+| **non-GKI + KernelPatch（APatch / SukiSU-Ultra）** | ARM64 | 实验性支持（仅 CI Artifact） | 独立 `.kpm` 驱动（不随 Release 分发），详见 [kpm/README.md](kpm/README.md) |
+
 ## 使用方法
 
-1. 从 [Releases](https://github.com/Afefegeb/fgetpriority/releases) 下载模块压缩包（自动构建覆盖 ARM64 GKI `android12-5.10` ~ `android17-6.18`），在 KernelSU 中刷入并重启（临时 Root 热安装时，重载 `.ko` 后执行一次软重启即可激活 `system_server` 隔离进程桥接）。
-2. 在 KernelSU 中打开本模块 WebUI。
+1. 从 [Releases](https://github.com/Afefegeb/fgetpriority/releases) 下载模块压缩包，在 KernelSU / Magisk / APatch 中刷入并重启（临时 Root 热安装时，重载 `.ko` 后执行一次软重启即可激活 `system_server` 隔离进程桥接）。
+2. 打开本模块 WebUI。
 3. 若配合 **HMA-OSS** 使用，点击 **「一键读取本机 HMA-OSS」**（或导入导出的 JSON 文件）即可自动生成分应用规则并生效；也可直接在「应用与 UID」页面手动勾选配置并保存。
+4. **non-GKI KernelPatch（`.kpm`）用户**请参阅 [kpm/README.md](kpm/README.md)。
 
 > **关于系统隐私空间 / 自带应用隐藏的提示**：
 > 如果某些应用仅通过手机系统自带的**隐私空间**或**应用隐藏**功能进行了隐藏，而没有加入 HMA-OSS 的模板或配置中，HMA-OSS 的 `config.json` 并不会记录这些应用。导入 HMA-OSS 后，若这些正在后台运行的应用仍在 UID 优先级查询中被扫到，你可以：

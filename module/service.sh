@@ -12,7 +12,10 @@ if [ "$1" = "--no-bg" ] || [ "$1" = "--reload" ]; then
 fi
 
 NEED_LOAD=1
-if lsmod 2>/dev/null | grep -qw fgetpriority; then
+if [ -x "$MODDIR/bin/fgpctl" ] && "$MODDIR/bin/fgpctl" status 2>/dev/null | grep -q '"backend":"kpm"'; then
+	# KernelPatch KPM driver is active; keep it untouched and skip LKM insmod/rmmod
+	NEED_LOAD=0
+elif lsmod 2>/dev/null | grep -qw fgetpriority; then
 	if [ "$FORCE_RELOAD" = "0" ] && [ -f "$MARKER" ] && [ "$(cat "$MARKER" 2>/dev/null)" = "$CUR_VC" ]; then
 		# Freshly loaded by post-fs-data.sh for this exact module version: keep live iso_host table
 		rm -f "$MARKER" 2>/dev/null
@@ -22,6 +25,9 @@ if lsmod 2>/dev/null | grep -qw fgetpriority; then
 		rm -f "$MARKER" 2>/dev/null
 		rmmod fgetpriority 2>/dev/null
 	fi
+elif [ ! -f "$KO" ]; then
+	# Non-GKI install without a matching .ko (e.g. using KernelPatch KPM)
+	NEED_LOAD=0
 fi
 
 if [ "$NEED_LOAD" = "1" ]; then

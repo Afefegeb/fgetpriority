@@ -27,11 +27,20 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
   - Runtime configuration is applied via a root-only register-backed `fgpctl` utility without creating `/proc`, `/sys`, or `/dev` control nodes.
   - Offline light-theme KernelSU WebUI (`module/webroot/`) with app/UID management, rule simulator, and official KernelSU `updateJson` update checks.
 
+## Kernel Support
+
+| Kernel Type | Architecture | Support Level | Notes |
+| --- | --- | --- | --- |
+| **GKI (`android12-5.10` ~ `android17-6.18`)** | ARM64 | Official (Prebuilt `.ko` in Releases) | Covers `android12-5.10`, `android13-5.10`, `android13-5.15`, `android14-5.15`, `android14-6.1`, `android15-6.6`, `android16-6.12`, `android17-6.18` |
+| **Custom / Self-Built non-GKI** | ARM64 | Supported (DIY) | Build as LKM (`kernel/README.md` / `kernel/build_ddk.sh`) or built-in into your kernel source |
+| **non-GKI with KernelPatch (APatch / SukiSU-Ultra)** | ARM64 | Experimental (CI Artifact only) | Standalone `.kpm` driver (not in Releases); see [kpm/README.md](kpm/README.md) |
+
 ## Usage
 
-1. Download the module ZIP from [Releases](https://github.com/Afefegeb/fgetpriority/releases) (covers ARM64 GKI `android12-5.10` through `android17-6.18`), install in KernelSU, and reboot (or soft-reboot on temporary root after loading the `.ko` so the `system_server` isolatedProcess bridge is activated).
-2. Open the module WebUI in KernelSU.
+1. Download the module ZIP from [Releases](https://github.com/Afefegeb/fgetpriority/releases), install in KernelSU / Magisk / APatch, and reboot (or soft-reboot on temporary root after loading the `.ko` so the `system_server` isolatedProcess bridge is activated).
+2. Open the module WebUI.
 3. If you use **HMA-OSS**, tap **Read Local HMA-OSS** (or import your exported JSON) to automatically generate per-caller kernel profiles; otherwise select applications directly in **Apps & UIDs** and save.
+4. For **non-GKI KernelPatch (`.kpm`)** users, refer to [kpm/README.md](kpm/README.md).
 
 > **Note on OS Privacy Space / Built-in App Hiding**:
 > Applications hidden solely by the operating system's built-in privacy space or system app-hide feature are not recorded in HMA-OSS's `config.json`. If a running app hidden by the system still appears in UID priority queries after importing HMA-OSS, either add it to your HMA-OSS template and re-import, or simply add that app/UID in the WebUI **Apps & UIDs -> Apps to Hide** list—global hidden entries automatically overlay onto all HMA-OSS policy slots.

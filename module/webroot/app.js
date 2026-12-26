@@ -20,6 +20,7 @@
       status_offline: "内核模块未加载",
       backend_raw: "Raw 分支热补丁",
       backend_kprobe: "Kprobe 回退模式",
+      backend_kpm: "KernelPatch (KPM)",
       backend_none: "离线",
       kprobe_warn_title: "Kprobe 回退模式：存在耗时侧信道风险",
       kprobe_warn_body: "当前内核模块未启用 Raw 分支热补丁，已自动回退到 Kprobe 模式。\n\nKprobe 每次截获 find_user() 都会触发 BRK 异常陷入，普通无权限应用只需对比 getpriority(PRIO_USER, 0) 与 getpriority(PRIO_USER, 10001) 的调用耗时，即可观测到明显延迟跳变（约 5–15 倍）从而感知模块存在。\n\n常见原因：其他内核模块过多导致加载地址超出 ARM64 BL ±128MB 范围、符号/包装形态未匹配，或传入了 force_kprobe=1。建议结合 dmesg 排查并尽量运行于「Raw 分支热补丁」模式。",
@@ -100,6 +101,7 @@
       toast_applied: "配置已保存并应用到内核",
       toast_apply_err: "保存或应用失败：",
       toast_reloaded: "内核模块已重载并同步配置",
+      toast_kpm_synced: "KPM 驱动运行中，已重新同步配置",
       toast_preset_ok: "已勾选检测到的敏感应用：",
       toast_preset_none: "未检测到预设敏感应用",
       toast_invalid_uid: "请输入 10000 到 19999 之间的有效 AppID",
@@ -139,6 +141,7 @@
       status_offline: "Kernel Module Offline",
       backend_raw: "Raw Branch Patch",
       backend_kprobe: "Kprobe Fallback",
+      backend_kpm: "KernelPatch (KPM)",
       backend_none: "Offline",
       kprobe_warn_title: "Kprobe Fallback: Timing Side-Channel Risk",
       kprobe_warn_body: "Raw branch patching is unavailable, so the module fell back to Kprobe.\n\nEach find_user() call hits a BRK exception trap under Kprobe. An unprivileged app can compare getpriority(PRIO_USER, 0) against getpriority(PRIO_USER, 10001) and observe a 5–15x latency spike, revealing the hook.\n\nCommon causes: module load address exceeding ARM64 BL ±128MB range (too many LKMs), unmatched kernel symbol/wrapper layout, or force_kprobe=1. Check dmesg and prefer running in Raw Branch Patch mode.",
@@ -219,6 +222,7 @@
       toast_applied: "Saved and applied to kernel",
       toast_apply_err: "Apply failed: ",
       toast_reloaded: "Kernel module reloaded and synced",
+      toast_kpm_synced: "KPM driver active; configuration resynced",
       toast_preset_ok: "Selected detected sensitive apps: ",
       toast_preset_none: "No preset sensitive apps detected",
       toast_invalid_uid: "Enter a valid AppID between 10000 and 19999",
@@ -564,7 +568,9 @@
       ? t("backend_raw")
       : k.backend === "kprobe"
         ? t("backend_kprobe")
-        : t("backend_none");
+        : k.backend === "kpm"
+          ? t("backend_kpm")
+          : t("backend_none");
 
     const modeNames = {
       0: t("mode_blacklist_title"),
@@ -1323,8 +1329,9 @@
       }
       const res = await ksuExec(`sh "${SYNC_SH}" reload-ko`);
       if (res.errno === 0) {
-        showToast(t("toast_reloaded"));
         await refreshAll();
+        const isKpm = statusData && statusData.kernel && statusData.kernel.backend === "kpm";
+        showToast(t(isKpm ? "toast_kpm_synced" : "toast_reloaded"));
       } else {
         showToast(t("toast_apply_err") + (res.stderr || `code ${res.errno}`));
       }
