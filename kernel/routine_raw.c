@@ -16,18 +16,17 @@
 #define KEEP_SYMBOL_NO_TAIL __attribute__((used)) noinline __attribute__((disable_tail_calls))
 #endif
 
-#ifdef MODULE /* trampoline patched to real find_user() at init */
+#ifdef MODULE /* trampoline patched to real find_user() or relocated prologue at init */
+#define FGP_ORIG_STUB_MAX_INSNS 30U
 __asm__ (
 	"\n .text"
 	"\n .p2align 2"
 	"\n .global gp_orig_find_user"
 	"\n gp_orig_find_user:"
 	"\n hint #34"	/* bti c (NOP on pre-v8.5, valid landing pad on v8.5+ BTI) */
-	"\n nop"	/* +4: patched to 'b find_user' (or movz x16 if out of +/-128MB) */
-	"\n nop"	/* +8: movk x16, lsl #16 */
-	"\n nop"	/* +12: movk x16, lsl #32 */
-	"\n nop"	/* +16: movk x16, lsl #48 */
-	"\n nop"	/* +20: br x16 */
+	"\n .rept 30"	/* +4..+120: Tier 1 (1 or 5 insns) or Tier 2 relocated prologue + ret x16 (<=29 insns) */
+	"\n nop"
+	"\n .endr"
 	"\n brk #1"
 );
 extern struct user_struct *gp_orig_find_user(kuid_t uid);
@@ -50,6 +49,25 @@ KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
 	asm volatile("" : "+r"(ret));
 	return ret;
 }
+
+#ifdef MODULE
+KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user_inline(kuid_t uid)
+{
+	/*
+	 * Tier-2 (> +/-128MB) prologue inline detour on find_user().
+	 * Scope strictly to priority syscalls (native ARM64 + compat ARM32)
+	 * so unrelated kernel callers pass through with ~3ns overhead.
+	 */
+	if (fgp_is_priority_syscall()) {
+		uid = fgp_filter_uid(uid);
+		asm volatile("" : "+r"(uid.val));
+	}
+
+	struct user_struct *ret = gp_orig_find_user(uid);
+	asm volatile("" : "+r"(ret));
+	return ret;
+}
+#endif
 
 #pragma GCC diagnostic pop
 #undef KEEP_SYMBOL_NO_TAIL
@@ -104,69 +122,72 @@ static uintptr_t fgp_raw_hook_addr = 0;
 static uintptr_t gp_orig_stub_site = 0;
 static unsigned int gp_orig_stub_insns = 0;
 
-static int fgp_patch_orig_trampoline(uintptr_t target_addr)
+/* Tier-2 find_user prologue inline detour state */
+static bool fgp_inline_active = false;
+static uintptr_t fgp_inline_target = 0;
+static uint32_t fgp_inline_orig_insns[FGP_INLINE_PROLOGUE_INSNS];
+
+static int fgp_patch_orig_trampoline_insns(const uint32_t *insns, unsigned int count)
 {
-	constexpr ptrdiff_t bl_max_delta = (1L << 25) * sizeof(uint32_t);
 	uintptr_t stub_entry = fgp_unwrap_cfi_jt((uintptr_t)&gp_orig_find_user);
 	uintptr_t site = stub_entry + sizeof(uint32_t); /* right after hint #34 */
-	uint32_t cur = 0;
-	ptrdiff_t delta = (ptrdiff_t)target_addr - (ptrdiff_t)site;
+	void *addrs[FGP_ORIG_STUB_MAX_INSNS];
+	uint32_t local_insns[FGP_ORIG_STUB_MAX_INSNS];
+	unsigned int i;
 	int ret;
 
-	if (copy_from_kernel_nofault(&cur, (void *)site, sizeof(cur)) || cur != FGP_AARCH64_NOP) {
-		pr_info("%s: unexpected trampoline insn 0x%x at 0x%lx\n", __func__, cur, site);
-		return -EFAULT;
+	if (!count || count > FGP_ORIG_STUB_MAX_INSNS)
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		uint32_t cur = 0;
+		uintptr_t addr = site + i * sizeof(uint32_t);
+		if (copy_from_kernel_nofault(&cur, (void *)addr, sizeof(cur)) || cur != FGP_AARCH64_NOP) {
+			pr_info("%s: unexpected trampoline insn 0x%x at 0x%lx (slot %u)\n",
+				__func__, cur, addr, i);
+			return -EFAULT;
+		}
+		addrs[i] = (void *)addr;
+		local_insns[i] = insns[i];
 	}
 
-	if (__builtin_labs(delta) < bl_max_delta) {
-		uint32_t insn = aarch64_insn_gen_branch_imm(site, target_addr, AARCH64_INSN_BRANCH_NOLINK);
-		void *addrs[1] = { (void *)site };
-		uint32_t insns[1] = { insn };
-
-		if (insn == AARCH64_BREAK_FAULT)
-			return -EINVAL;
-
-		ret = aarch64_insn_patch_text(addrs, insns, 1);
-		if (ret)
-			return ret;
-
-		gp_orig_stub_site = site;
-		gp_orig_stub_insns = 1;
-		return 0;
-	}
-
-	/* Long-range trampoline via x16 (BTI c compatible with BR x16) */
-	void *addrs[5] = {
-		(void *)(site + 0 * sizeof(uint32_t)),
-		(void *)(site + 1 * sizeof(uint32_t)),
-		(void *)(site + 2 * sizeof(uint32_t)),
-		(void *)(site + 3 * sizeof(uint32_t)),
-		(void *)(site + 4 * sizeof(uint32_t)),
-	};
-	uint32_t insns[5] = {
-		0xd2800010U | (((uint32_t)((target_addr >>  0) & 0xffffU)) << 5), /* movz x16, #imm0 */
-		0xf2a00010U | (((uint32_t)((target_addr >> 16) & 0xffffU)) << 5), /* movk x16, #imm16, lsl #16 */
-		0xf2c00010U | (((uint32_t)((target_addr >> 32) & 0xffffU)) << 5), /* movk x16, #imm32, lsl #32 */
-		0xf2e00010U | (((uint32_t)((target_addr >> 48) & 0xffffU)) << 5), /* movk x16, #imm48, lsl #48 */
-		0xd61f0200U,                                                      /* br x16 */
-	};
-
-	ret = aarch64_insn_patch_text(addrs, insns, 5);
+	ret = aarch64_insn_patch_text(addrs, local_insns, (int)count);
 	if (ret)
 		return ret;
 
 	gp_orig_stub_site = site;
-	gp_orig_stub_insns = 5;
+	gp_orig_stub_insns = count;
 	return 0;
+}
+
+static int fgp_patch_orig_trampoline(uintptr_t target_addr)
+{
+	constexpr ptrdiff_t bl_max_delta = (1L << 25) * sizeof(uint32_t);
+	uintptr_t stub_entry = fgp_unwrap_cfi_jt((uintptr_t)&gp_orig_find_user);
+	uintptr_t site = stub_entry + sizeof(uint32_t);
+	ptrdiff_t delta = (ptrdiff_t)target_addr - (ptrdiff_t)site;
+
+	if (__builtin_labs(delta) < bl_max_delta) {
+		uint32_t insn = aarch64_insn_gen_branch_imm(site, target_addr, AARCH64_INSN_BRANCH_NOLINK);
+		if (insn == AARCH64_BREAK_FAULT)
+			return -EINVAL;
+		return fgp_patch_orig_trampoline_insns(&insn, 1U);
+	}
+
+	/* Long-range trampoline via x16 (BTI c compatible with BR x16) */
+	uint32_t insns[5];
+	fgp_arm64_emit_mov64(insns, 16U, (uint64_t)target_addr);
+	insns[4] = FGP_AARCH64_BR_X16;
+	return fgp_patch_orig_trampoline_insns(insns, 5U);
 }
 
 static void fgp_unpatch_orig_trampoline(void)
 {
-	void *addrs[5];
-	uint32_t insns[5];
+	void *addrs[FGP_ORIG_STUB_MAX_INSNS];
+	uint32_t insns[FGP_ORIG_STUB_MAX_INSNS];
 	unsigned int i;
 
-	if (!gp_orig_stub_site || !gp_orig_stub_insns)
+	if (!gp_orig_stub_site || !gp_orig_stub_insns || gp_orig_stub_insns > FGP_ORIG_STUB_MAX_INSNS)
 		return;
 
 	for (i = 0; i < gp_orig_stub_insns; i++) {
@@ -177,6 +198,126 @@ static void fgp_unpatch_orig_trampoline(void)
 	aarch64_insn_patch_text(addrs, insns, (int)gp_orig_stub_insns);
 	gp_orig_stub_site = 0;
 	gp_orig_stub_insns = 0;
+}
+
+/*
+ * Tier-2 (> +/-128MB) inline prologue detour on find_user():
+ *   - Requires zero extra RX page allocations and zero set_memory_x calls.
+ *   - Validates find_user body has no internal branches jumping into [+0, +24).
+ *   - Relocates the 6 stolen prologue instructions (including PACIASP/SCS/ADRP)
+ *     into gp_orig_find_user followed by `movz/movk x16; ret x16` to find_user+24
+ *     (`ret x16` clears PSTATE.BTYPE so ARMv8.5 BTI never faults mid-function).
+ *   - Atomically patches find_user+0..+20 via stop_machine with BTI-c + br x16.
+ */
+static int fgp_inline_hook_init(uintptr_t find_user_addr)
+{
+	size_t sym_sz = get_ksym_size(find_user_addr, 0);
+	uint32_t orig[FGP_INLINE_PROLOGUE_INSNS];
+	uint32_t tramp[FGP_ORIG_STUB_MAX_INSNS];
+	unsigned int tramp_cnt = 0;
+	uintptr_t resume_addr = find_user_addr + FGP_INLINE_PROLOGUE_BYTES;
+	uintptr_t hook_addr = fgp_unwrap_cfi_jt((uintptr_t)&gphook_find_user_inline);
+	void *detour_addrs[FGP_INLINE_PROLOGUE_INSNS];
+	uint32_t detour_insns[FGP_INLINE_PROLOGUE_INSNS];
+	unsigned int i;
+	size_t off;
+	int ret;
+
+	if (sym_sz < FGP_INLINE_PROLOGUE_BYTES || sym_sz > 4096) {
+		pr_info("%s: find_user size %zu unsuitable for inline detour\n", __func__, sym_sz);
+		return -EINVAL;
+	}
+
+	/* Ensure no branch in find_user body jumps back into the overwritten prologue */
+	for (off = FGP_INLINE_PROLOGUE_BYTES; off + sizeof(uint32_t) <= sym_sz; off += sizeof(uint32_t)) {
+		uint32_t insn = 0;
+		uintptr_t pc = find_user_addr + off;
+		uintptr_t dst = 0;
+
+		if (copy_from_kernel_nofault(&insn, (void *)pc, sizeof(insn)))
+			return -EFAULT;
+		if (fgp_arm64_decode_branch_target(pc, insn, &dst) &&
+		    dst >= find_user_addr && dst < resume_addr) {
+			pr_info("%s: internal branch at +0x%zx targets prologue 0x%lx; declining inline\n",
+				__func__, off, dst);
+			return -EOPNOTSUPP;
+		}
+	}
+
+	/* Validate and relocate the 6 stolen prologue instructions */
+	for (i = 0; i < FGP_INLINE_PROLOGUE_INSNS; i++) {
+		uintptr_t pc = find_user_addr + i * sizeof(uint32_t);
+		int n;
+
+		if (copy_from_kernel_nofault(&orig[i], (void *)pc, sizeof(orig[i])))
+			return -EFAULT;
+
+		n = fgp_arm64_relocate_prologue_insn(pc, orig[i],
+						     &tramp[tramp_cnt],
+						     FGP_ORIG_STUB_MAX_INSNS - 5U - tramp_cnt);
+		if (n < 0) {
+			pr_info("%s: prologue insn[%u]=0x%08x at 0x%lx not relocatable (%d); declining inline\n",
+				__func__, i, orig[i], pc, n);
+			return n;
+		}
+		tramp_cnt += (unsigned int)n;
+	}
+
+	/* Append BTI-safe absolute jump back to find_user + 24 via ret x16 */
+	fgp_arm64_emit_mov64(&tramp[tramp_cnt], 16U, (uint64_t)resume_addr);
+	tramp[tramp_cnt + 4U] = FGP_AARCH64_RET_X16;
+	tramp_cnt += 5U;
+
+	ret = fgp_patch_orig_trampoline_insns(tramp, tramp_cnt);
+	if (ret)
+		return ret;
+
+	/* Build atomic 6-instruction detour: bti c; movz/movk x16, hook_addr; br x16 */
+	detour_insns[0] = FGP_AARCH64_BTI_C;
+	fgp_arm64_emit_mov64(&detour_insns[1], 16U, (uint64_t)hook_addr);
+	detour_insns[5] = FGP_AARCH64_BR_X16;
+	for (i = 0; i < FGP_INLINE_PROLOGUE_INSNS; i++)
+		detour_addrs[i] = (void *)(find_user_addr + i * sizeof(uint32_t));
+
+	ret = aarch64_insn_patch_text(detour_addrs, detour_insns, (int)FGP_INLINE_PROLOGUE_INSNS);
+	if (ret) {
+		fgp_unpatch_orig_trampoline();
+		return ret;
+	}
+
+	for (i = 0; i < FGP_INLINE_PROLOGUE_INSNS; i++)
+		fgp_inline_orig_insns[i] = orig[i];
+	fgp_inline_target = find_user_addr;
+	fgp_inline_active = true;
+
+	WRITE_ONCE(fgp_backend_type, FGP_BACKEND_RAW);
+	pr_info("%s: ok! raw-inline find_user=0x%lx (sz=%zu, tramp=%u insns, hook=0x%lx)\n",
+		__func__, find_user_addr, sym_sz, tramp_cnt, hook_addr);
+	return 0;
+}
+
+static int fgp_inline_hook_exit(void)
+{
+	void *addrs[FGP_INLINE_PROLOGUE_INSNS];
+	unsigned int i;
+	int ret;
+
+	if (!fgp_inline_active || !fgp_inline_target)
+		return 0;
+
+	for (i = 0; i < FGP_INLINE_PROLOGUE_INSNS; i++)
+		addrs[i] = (void *)(fgp_inline_target + i * sizeof(uint32_t));
+
+	ret = aarch64_insn_patch_text(addrs, fgp_inline_orig_insns, (int)FGP_INLINE_PROLOGUE_INSNS);
+	if (ret) {
+		pr_info("%s: restore find_user prologue failed: %d\n", __func__, ret);
+		return ret;
+	}
+
+	fgp_inline_active = false;
+	fgp_inline_target = 0;
+	WRITE_ONCE(fgp_backend_type, FGP_BACKEND_NONE);
+	return 0;
 }
 #endif
 
@@ -294,7 +435,7 @@ static void getpriority_hook_rollback(void)
 static __init int getpriority_hook_init(void)
 {
 #ifdef MODULE
-	if (!aarch64_insn_gen_branch_imm_fn || !aarch64_insn_patch_text_fn)
+	if (!aarch64_insn_patch_text_fn)
 		return -ENOENT;
 #endif
 	uintptr_t symbol_raw = kallsyms_lookup_name("find_user");
@@ -302,6 +443,14 @@ static __init int getpriority_hook_init(void)
 	uintptr_t symbol_cfi_jt = kallsyms_lookup_name("find_user.cfi_jt");
 	if (!symbol_addr)
 		return -ENOENT;
+
+#ifdef MODULE
+	if (force_inline || !aarch64_insn_gen_branch_imm_fn) {
+		pr_info("%s: using Tier-2 find_user prologue inline detour (force_inline=%d)\n",
+			__func__, (int)force_inline);
+		return fgp_inline_hook_init(symbol_addr);
+	}
+#endif
 
 	/* Unwrap .cfi_jt so BL lands directly on gphook_find_user body */
 	uintptr_t hook_addr = fgp_unwrap_cfi_jt((uintptr_t)&gphook_find_user);
@@ -326,6 +475,10 @@ static __init int getpriority_hook_init(void)
 			getpriority_hook_rollback();
 #ifdef MODULE
 			fgp_unpatch_orig_trampoline();
+			if (ret == -ERANGE || ret == -ENOENT) {
+				pr_info("%s: trying Tier-2 find_user prologue inline detour\n", __func__);
+				return fgp_inline_hook_init(symbol_addr);
+			}
 #endif
 			return ret;
 		}
@@ -346,6 +499,10 @@ static __init int getpriority_hook_init(void)
 			getpriority_hook_rollback();
 #ifdef MODULE
 			fgp_unpatch_orig_trampoline();
+			if (ret == -ERANGE) {
+				pr_info("%s: trying Tier-2 find_user prologue inline detour\n", __func__);
+				return fgp_inline_hook_init(symbol_addr);
+			}
 #endif
 			return ret;
 		}
@@ -359,6 +516,10 @@ static __init int getpriority_hook_init(void)
 
 static int getpriority_hook_exit(void)
 {
+#ifdef MODULE
+	if (fgp_inline_active)
+		return fgp_inline_hook_exit();
+#endif
 	if (!patched_callsite_count)
 		return 0;
 

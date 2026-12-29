@@ -232,6 +232,10 @@ static bool force_kprobe = false;
 module_param(force_kprobe, bool, 0444);
 MODULE_PARM_DESC(force_kprobe, "Skip raw branch patching and use kprobe backend directly");
 
+static bool force_inline = false;
+module_param(force_inline, bool, 0444);
+MODULE_PARM_DESC(force_inline, "Skip direct BL patching and use Tier-2 find_user prologue inline detour");
+
 static struct kobject *mod_kobj_parent_backup = nullptr;
 
 #endif // MODULE
@@ -302,6 +306,10 @@ static int __init fgetpriority_init(void)
 	if (err)
 		return err;
 #endif
+	int st_err = fgp_state_init();
+	if (st_err)
+		return st_err;
+
 	int ret =
 #ifdef MODULE
 		force_kprobe ? -EOPNOTSUPP :
@@ -317,6 +325,7 @@ static int __init fgetpriority_init(void)
 		goto done;
 
 	pr_info("init: kp fallback failed! ret: %d\n", ret);
+	fgp_state_cleanup();
 	return ret;
 
 done:;
