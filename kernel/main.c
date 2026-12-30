@@ -187,6 +187,14 @@ found_candidate:;
 
 static noinline uintptr_t fgp_unwrap_cfi_jt(uintptr_t addr);
 
+static uintptr_t synchronize_rcu_tasks_fn = 0x0;
+static __nocfi void fgp_synchronize_rcu_tasks(void)
+{
+	if (synchronize_rcu_tasks_fn)
+		((void (*)(void))synchronize_rcu_tasks_fn)();
+	synchronize_rcu();
+}
+
 static int bootstrap_module(void)
 {
 	/**
@@ -222,6 +230,7 @@ resolve:
 	/* Optional for kprobe fallback: leave NULL so getpriority_hook_init() degrades gracefully */
 	aarch64_insn_gen_branch_imm_fn = (uintptr_t)kallsyms_lookup_name("aarch64_insn_gen_branch_imm");
 	aarch64_insn_patch_text_fn = (uintptr_t)kallsyms_lookup_name("aarch64_insn_patch_text");
+	synchronize_rcu_tasks_fn = (uintptr_t)kallsyms_lookup_name("synchronize_rcu_tasks");
 
 	smp_mb();
 
@@ -232,9 +241,9 @@ static bool force_kprobe = false;
 module_param(force_kprobe, bool, 0444);
 MODULE_PARM_DESC(force_kprobe, "Skip raw branch patching and use kprobe backend directly");
 
-static bool force_inline = false;
-module_param(force_inline, bool, 0444);
-MODULE_PARM_DESC(force_inline, "Skip direct BL patching and use Tier-2 find_user prologue inline detour");
+static bool force_veneer = false;
+module_param(force_veneer, bool, 0444);
+MODULE_PARM_DESC(force_veneer, "Skip direct BL patching and force Tier-2 core .text alignment veneer");
 
 static struct kobject *mod_kobj_parent_backup = nullptr;
 
@@ -350,7 +359,8 @@ static void __exit fgetpriority_exit(void)
 	if (r)
 		pr_info("%s: ret: %d \n", __func__, r);
 	else {
-		synchronize_rcu();
+		fgp_synchronize_rcu_tasks();
+		fgp_unpatch_veneer();
 		fgp_unpatch_orig_trampoline();
 	}
 

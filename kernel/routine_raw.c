@@ -16,17 +16,19 @@
 #define KEEP_SYMBOL_NO_TAIL __attribute__((used)) noinline __attribute__((disable_tail_calls))
 #endif
 
-#ifdef MODULE /* trampoline patched to real find_user() or relocated prologue at init */
-#define FGP_ORIG_STUB_MAX_INSNS 30U
+#ifdef MODULE /* trampoline patched to real find_user() at init */
+#define FGP_ORIG_STUB_MAX_INSNS 5U
 __asm__ (
 	"\n .text"
 	"\n .p2align 2"
 	"\n .global gp_orig_find_user"
 	"\n gp_orig_find_user:"
 	"\n hint #34"	/* bti c (NOP on pre-v8.5, valid landing pad on v8.5+ BTI) */
-	"\n .rept 30"	/* +4..+120: Tier 1 (1 or 5 insns) or Tier 2 relocated prologue + ret x16 (<=29 insns) */
-	"\n nop"
-	"\n .endr"
+	"\n nop"	/* +4:  b find_user (Tier 1) or movz x16 (long-range) */
+	"\n nop"	/* +8:  movk x16, lsl #16 */
+	"\n nop"	/* +12: movk x16, lsl #32 */
+	"\n nop"	/* +16: movk x16, lsl #48 */
+	"\n nop"	/* +20: br x16 */
 	"\n brk #1"
 );
 extern struct user_struct *gp_orig_find_user(kuid_t uid);
@@ -49,25 +51,6 @@ KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
 	asm volatile("" : "+r"(ret));
 	return ret;
 }
-
-#ifdef MODULE
-KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user_inline(kuid_t uid)
-{
-	/*
-	 * Tier-2 (> +/-128MB) prologue inline detour on find_user().
-	 * Scope strictly to priority syscalls (native ARM64 + compat ARM32)
-	 * so unrelated kernel callers pass through with ~3ns overhead.
-	 */
-	if (fgp_is_priority_syscall()) {
-		uid = fgp_filter_uid(uid);
-		asm volatile("" : "+r"(uid.val));
-	}
-
-	struct user_struct *ret = gp_orig_find_user(uid);
-	asm volatile("" : "+r"(ret));
-	return ret;
-}
-#endif
 
 #pragma GCC diagnostic pop
 #undef KEEP_SYMBOL_NO_TAIL
@@ -122,10 +105,9 @@ static uintptr_t fgp_raw_hook_addr = 0;
 static uintptr_t gp_orig_stub_site = 0;
 static unsigned int gp_orig_stub_insns = 0;
 
-/* Tier-2 find_user prologue inline detour state */
-static bool fgp_inline_active = false;
-static uintptr_t fgp_inline_target = 0;
-static uint32_t fgp_inline_orig_insns[FGP_INLINE_PROLOGUE_INSNS];
+/* Tier-2 core .text linker alignment veneer state (for > +/-128MB module placement) */
+static uintptr_t fgp_veneer_addr = 0;
+static uint32_t fgp_veneer_orig_word = 0;
 
 static int fgp_patch_orig_trampoline_insns(const uint32_t *insns, unsigned int count)
 {
@@ -200,124 +182,253 @@ static void fgp_unpatch_orig_trampoline(void)
 	gp_orig_stub_insns = 0;
 }
 
-/*
- * Tier-2 (> +/-128MB) inline prologue detour on find_user():
- *   - Requires zero extra RX page allocations and zero set_memory_x calls.
- *   - Validates find_user body has no internal branches jumping into [+0, +24).
- *   - Relocates the 6 stolen prologue instructions (including PACIASP/SCS/ADRP)
- *     into gp_orig_find_user followed by `movz/movk x16; ret x16` to find_user+24
- *     (`ret x16` clears PSTATE.BTYPE so ARMv8.5 BTI never faults mid-function).
- *   - Atomically patches find_user+0..+20 via stop_machine with BTI-c + br x16.
- */
-static int fgp_inline_hook_init(uintptr_t find_user_addr)
+struct fgp_addr_range {
+	uintptr_t start;
+	uintptr_t end;
+};
+
+struct fgp_veneer_ctx {
+	uintptr_t stext;
+	uintptr_t etext;
+	uintptr_t anchor;
+	struct fgp_addr_range excl[4];
+	unsigned int excl_cnt;
+};
+
+static void fgp_veneer_add_excl(struct fgp_veneer_ctx *ctx, uintptr_t start, uintptr_t end)
 {
-	size_t sym_sz = get_ksym_size(find_user_addr, 0);
-	uint32_t orig[FGP_INLINE_PROLOGUE_INSNS];
-	uint32_t tramp[FGP_ORIG_STUB_MAX_INSNS];
-	unsigned int tramp_cnt = 0;
-	uintptr_t resume_addr = find_user_addr + FGP_INLINE_PROLOGUE_BYTES;
-	uintptr_t hook_addr = fgp_unwrap_cfi_jt((uintptr_t)&gphook_find_user_inline);
-	void *detour_addrs[FGP_INLINE_PROLOGUE_INSNS];
-	uint32_t detour_insns[FGP_INLINE_PROLOGUE_INSNS];
+	if (!start || !end || end <= start || ctx->excl_cnt >= ARRAY_SIZE(ctx->excl))
+		return;
+	ctx->excl[ctx->excl_cnt].start = start;
+	ctx->excl[ctx->excl_cnt].end = end;
+	ctx->excl_cnt++;
+}
+
+static bool fgp_veneer_overlaps_excl(const struct fgp_veneer_ctx *ctx,
+				     uintptr_t start, uintptr_t end)
+{
 	unsigned int i;
-	size_t off;
+	for (i = 0; i < ctx->excl_cnt; i++) {
+		if (start < ctx->excl[i].end && end > ctx->excl[i].start)
+			return true;
+	}
+	return false;
+}
+
+static bool fgp_is_empty_symbol_gap(uintptr_t gap_start, uintptr_t gap_end)
+{
+	unsigned long sz = 0, off = 0;
+
+	if (!gap_start || !gap_end || gap_end <= gap_start || (gap_end - gap_start) > 65536U)
+		return false;
+	if (!kallsyms_lookup_size_offset(gap_start, &sz, &off))
+		return false;
+	return off == 0 && gap_start + sz == gap_end;
+}
+
+/*
+ * Scan backwards inside [gap_start, gap_end) on 32-byte aligned boundaries for a
+ * verified unused linker alignment padding slot:
+ *   - Window [slot - lead_guard, slot + 32) lies strictly inside [gap_start, gap_end),
+ *     strictly outside all excluded special sections (pKVM hyp, idmap, KPTI tramp).
+ *   - Every 32-bit word in [slot - lead_guard, slot + 32) matches one uniform padding
+ *     fill word (0x00000000 UDF#0 or 0xd503201f NOP).
+ *   - When require_sym_end_at_etext is true (5.10/5.15 .got-aware tail), kallsyms must
+ *     confirm no symbol starts within lead_guard bytes before slot or anywhere up to _etext.
+ */
+static bool fgp_veneer_scan_range(const struct fgp_veneer_ctx *ctx,
+				  uintptr_t gap_start, uintptr_t gap_end,
+				  size_t lead_guard, bool require_sym_end_at_etext,
+				  uintptr_t *slot_out, uint32_t *fill_out)
+{
+	constexpr ptrdiff_t bl_max_delta = (1L << 25) * sizeof(uint32_t);
+	uintptr_t slot;
+
+	if (!gap_start || !gap_end || gap_end <= gap_start)
+		return false;
+	if (gap_start < ctx->stext || gap_end > ctx->etext)
+		return false;
+	if ((gap_end - gap_start) < lead_guard + FGP_VENEER_SLOT_STRIDE)
+		return false;
+
+	slot = (gap_end - FGP_VENEER_SLOT_STRIDE) & ~(uintptr_t)(FGP_VENEER_SLOT_STRIDE - 1U);
+	while (slot >= gap_start + lead_guard) {
+		uintptr_t win_start = slot - lead_guard;
+		uintptr_t win_end = slot + FGP_VENEER_SLOT_STRIDE;
+		uintptr_t p;
+		uint32_t fill = 0;
+		bool first = true;
+		bool ok = true;
+
+		if (fgp_veneer_overlaps_excl(ctx, win_start, win_end))
+			goto next_slot;
+
+		if (ctx->anchor && __builtin_labs((ptrdiff_t)slot - (ptrdiff_t)ctx->anchor) >= bl_max_delta)
+			goto next_slot;
+
+		if (require_sym_end_at_etext) {
+			unsigned long sym_sz = 0, sym_off = 0;
+			if (!kallsyms_lookup_size_offset(slot, &sym_sz, &sym_off) ||
+			    sym_off < lead_guard ||
+			    (slot - sym_off) + sym_sz != ctx->etext)
+				goto next_slot;
+		}
+
+		for (p = win_start; p < win_end; p += sizeof(uint32_t)) {
+			uint32_t w = 0;
+			if (copy_from_kernel_nofault(&w, (void *)p, sizeof(w))) {
+				ok = false;
+				break;
+			}
+			if (first) {
+				if (!fgp_arm64_is_padding_insn(w)) {
+					ok = false;
+					break;
+				}
+				fill = w;
+				first = false;
+			} else if (w != fill) {
+				ok = false;
+				break;
+			}
+		}
+
+		if (ok && !first) {
+			*slot_out = slot;
+			*fill_out = fill;
+			return true;
+		}
+
+next_slot:
+		if (slot < FGP_VENEER_SLOT_STRIDE)
+			break;
+		slot -= FGP_VENEER_SLOT_STRIDE;
+	}
+
+	return false;
+}
+
+/*
+ * Locate and populate a 24-byte pure-instruction veneer in verified dead linker
+ * alignment padding inside [_stext, _etext), using ONLY aarch64_insn_patch_text
+ * (zero extra unexported allocator symbols, zero /proc/vmallocinfo RX pages,
+ * 100% BTI-c + XOM compatible, and keeps all syscall hooks single-4B atomic BLs).
+ */
+static int fgp_veneer_install(uintptr_t anchor_addr, uintptr_t hook_addr, uintptr_t *veneer_out)
+{
+	struct fgp_veneer_ctx ctx = { 0 };
+	uintptr_t hyp_idmap_start = kallsyms_lookup_name("__hyp_idmap_text_start");
+	uintptr_t hyp_start = kallsyms_lookup_name("__hyp_text_start");
+	uintptr_t hyp_end = kallsyms_lookup_name("__hyp_text_end");
+	uintptr_t kprobes_end = kallsyms_lookup_name("__kprobes_text_end");
+	uintptr_t idmap_start = kallsyms_lookup_name("__idmap_text_start");
+	uintptr_t idmap_end = kallsyms_lookup_name("__idmap_text_end");
+	uintptr_t tramp_start = kallsyms_lookup_name("__entry_tramp_text_start");
+	uintptr_t tramp_end = kallsyms_lookup_name("__entry_tramp_text_end");
+	uintptr_t slot = 0;
+	uint32_t orig_fill = 0;
+	bool found = false;
+	const char *region = NULL;
+	void *addrs[FGP_VENEER_INSNS];
+	uint32_t insns[FGP_VENEER_INSNS];
+	unsigned int i;
 	int ret;
 
-	if (sym_sz < FGP_INLINE_PROLOGUE_BYTES || sym_sz > 4096) {
-		pr_info("%s: find_user size %zu unsuitable for inline detour\n", __func__, sym_sz);
-		return -EINVAL;
+	ctx.stext = kallsyms_lookup_name("_stext");
+	ctx.etext = kallsyms_lookup_name("_etext");
+	ctx.anchor = anchor_addr;
+
+	if (!ctx.stext || !ctx.etext || ctx.etext <= ctx.stext || (ctx.etext & 0xfffU) != 0U) {
+		pr_info("%s: invalid kernel text bounds [_stext=0x%lx, _etext=0x%lx)\n",
+			__func__, ctx.stext, ctx.etext);
+		return -ENOENT;
 	}
 
-	/* Ensure no branch in find_user body jumps back into the overwritten prologue */
-	for (off = FGP_INLINE_PROLOGUE_BYTES; off + sizeof(uint32_t) <= sym_sz; off += sizeof(uint32_t)) {
-		uint32_t insn = 0;
-		uintptr_t pc = find_user_addr + off;
-		uintptr_t dst = 0;
+	fgp_veneer_add_excl(&ctx, hyp_idmap_start, hyp_end);
+	fgp_veneer_add_excl(&ctx, hyp_start, hyp_end);
+	fgp_veneer_add_excl(&ctx, idmap_start, idmap_end);
+	fgp_veneer_add_excl(&ctx, tramp_start, tramp_end);
 
-		if (copy_from_kernel_nofault(&insn, (void *)pc, sizeof(insn)))
-			return -EFAULT;
-		if (fgp_arm64_decode_branch_target(pc, insn, &dst) &&
-		    dst >= find_user_addr && dst < resume_addr) {
-			pr_info("%s: internal branch at +0x%zx targets prologue 0x%lx; declining inline\n",
-				__func__, off, dst);
-			return -EOPNOTSUPP;
+	/* Gap 1 (6.1~6.18 primary): [__hyp_text_end, _etext) pure SEGMENT_ALIGN tail */
+	if (!found && fgp_is_empty_symbol_gap(hyp_end, ctx.etext)) {
+		found = fgp_veneer_scan_range(&ctx, hyp_end, ctx.etext, 32U, false, &slot, &orig_fill);
+		if (found)
+			region = "hyp_end.._etext";
+	}
+
+	/* Gap 2 (5.10~6.18 KVM pre-hyp ALIGN(PAGE_SIZE)): [__kprobes_text_end, hyp_begin) */
+	if (!found) {
+		uintptr_t hyp_begin = hyp_idmap_start ? hyp_idmap_start : hyp_start;
+		if (fgp_is_empty_symbol_gap(kprobes_end, hyp_begin)) {
+			found = fgp_veneer_scan_range(&ctx, kprobes_end, hyp_begin, 32U, false, &slot, &orig_fill);
+			if (found)
+				region = "kprobes_end..hyp_start";
 		}
 	}
 
-	/* Validate and relocate the 6 stolen prologue instructions */
-	for (i = 0; i < FGP_INLINE_PROLOGUE_INSNS; i++) {
-		uintptr_t pc = find_user_addr + i * sizeof(uint32_t);
-		int n;
-
-		if (copy_from_kernel_nofault(&orig[i], (void *)pc, sizeof(orig[i])))
-			return -EFAULT;
-
-		n = fgp_arm64_relocate_prologue_insn(pc, orig[i],
-						     &tramp[tramp_cnt],
-						     FGP_ORIG_STUB_MAX_INSNS - 5U - tramp_cnt);
-		if (n < 0) {
-			pr_info("%s: prologue insn[%u]=0x%08x at 0x%lx not relocatable (%d); declining inline\n",
-				__func__, i, orig[i], pc, n);
-			return n;
-		}
-		tramp_cnt += (unsigned int)n;
+	/* Gap 3 (non-KVM kernels): [__kprobes_text_end, _etext) */
+	if (!found && !hyp_end && fgp_is_empty_symbol_gap(kprobes_end, ctx.etext)) {
+		found = fgp_veneer_scan_range(&ctx, kprobes_end, ctx.etext, 32U, false, &slot, &orig_fill);
+		if (found)
+			region = "kprobes_end.._etext";
 	}
 
-	/* Append BTI-safe absolute jump back to find_user + 24 via ret x16 */
-	fgp_arm64_emit_mov64(&tramp[tramp_cnt], 16U, (uint64_t)resume_addr);
-	tramp[tramp_cnt + 4U] = FGP_AARCH64_RET_X16;
-	tramp_cnt += 5U;
+	/* Gap 4 (5.10/5.15 .got-aware _etext tail): require >= 128B contiguous uniform tail */
+	if (!found) {
+		uintptr_t floor = (ctx.etext > 65536U && ctx.etext - 65536U > ctx.stext)
+			? (ctx.etext - 65536U) : ctx.stext;
+		if (hyp_end && hyp_end < ctx.etext && hyp_end > floor)
+			floor = hyp_end;
+		if (idmap_end && idmap_end < ctx.etext && idmap_end > floor)
+			floor = idmap_end;
+		if (tramp_end && tramp_end < ctx.etext && tramp_end > floor)
+			floor = tramp_end;
 
-	ret = fgp_patch_orig_trampoline_insns(tramp, tramp_cnt);
-	if (ret)
-		return ret;
+		found = fgp_veneer_scan_range(&ctx, floor, ctx.etext, 96U, true, &slot, &orig_fill);
+		if (found)
+			region = "etext_tail";
+	}
 
-	/* Build atomic 6-instruction detour: bti c; movz/movk x16, hook_addr; br x16 */
-	detour_insns[0] = FGP_AARCH64_BTI_C;
-	fgp_arm64_emit_mov64(&detour_insns[1], 16U, (uint64_t)hook_addr);
-	detour_insns[5] = FGP_AARCH64_BR_X16;
-	for (i = 0; i < FGP_INLINE_PROLOGUE_INSNS; i++)
-		detour_addrs[i] = (void *)(find_user_addr + i * sizeof(uint32_t));
+	if (!found) {
+		pr_info("%s: no verified linker alignment padding slot found in [_stext, _etext)\n", __func__);
+		return -ENOSPC;
+	}
 
-	ret = aarch64_insn_patch_text(detour_addrs, detour_insns, (int)FGP_INLINE_PROLOGUE_INSNS);
+	fgp_arm64_build_veneer(insns, (uint64_t)hook_addr);
+	for (i = 0; i < FGP_VENEER_INSNS; i++)
+		addrs[i] = (void *)(slot + i * sizeof(uint32_t));
+
+	ret = aarch64_insn_patch_text(addrs, insns, (int)FGP_VENEER_INSNS);
 	if (ret) {
-		fgp_unpatch_orig_trampoline();
+		pr_info("%s: patch veneer at 0x%lx failed: %d\n", __func__, slot, ret);
 		return ret;
 	}
 
-	for (i = 0; i < FGP_INLINE_PROLOGUE_INSNS; i++)
-		fgp_inline_orig_insns[i] = orig[i];
-	fgp_inline_target = find_user_addr;
-	fgp_inline_active = true;
-
-	WRITE_ONCE(fgp_backend_type, FGP_BACKEND_RAW);
-	pr_info("%s: ok! raw-inline find_user=0x%lx (sz=%zu, tramp=%u insns, hook=0x%lx)\n",
-		__func__, find_user_addr, sym_sz, tramp_cnt, hook_addr);
+	fgp_veneer_addr = slot;
+	fgp_veneer_orig_word = orig_fill;
+	*veneer_out = slot;
+	pr_info("%s: installed 24B veneer at 0x%lx (%s, fill=0x%08x -> hook=0x%lx)\n",
+		__func__, slot, region, orig_fill, hook_addr);
 	return 0;
 }
 
-static int fgp_inline_hook_exit(void)
+static void fgp_unpatch_veneer(void)
 {
-	void *addrs[FGP_INLINE_PROLOGUE_INSNS];
+	void *addrs[FGP_VENEER_INSNS];
+	uint32_t insns[FGP_VENEER_INSNS];
 	unsigned int i;
-	int ret;
 
-	if (!fgp_inline_active || !fgp_inline_target)
-		return 0;
+	if (!fgp_veneer_addr)
+		return;
 
-	for (i = 0; i < FGP_INLINE_PROLOGUE_INSNS; i++)
-		addrs[i] = (void *)(fgp_inline_target + i * sizeof(uint32_t));
-
-	ret = aarch64_insn_patch_text(addrs, fgp_inline_orig_insns, (int)FGP_INLINE_PROLOGUE_INSNS);
-	if (ret) {
-		pr_info("%s: restore find_user prologue failed: %d\n", __func__, ret);
-		return ret;
+	for (i = 0; i < FGP_VENEER_INSNS; i++) {
+		addrs[i] = (void *)(fgp_veneer_addr + i * sizeof(uint32_t));
+		insns[i] = fgp_veneer_orig_word;
 	}
 
-	fgp_inline_active = false;
-	fgp_inline_target = 0;
-	WRITE_ONCE(fgp_backend_type, FGP_BACKEND_NONE);
-	return 0;
+	aarch64_insn_patch_text(addrs, insns, (int)FGP_VENEER_INSNS);
+	fgp_veneer_addr = 0;
+	fgp_veneer_orig_word = 0;
 }
 #endif
 
@@ -432,54 +543,20 @@ static void getpriority_hook_rollback(void)
 	}
 }
 
-static __init int getpriority_hook_init(void)
+static int fgp_patch_all_syscalls(uintptr_t symbol_addr, uintptr_t symbol_cfi_jt,
+				  uintptr_t branch_target)
 {
-#ifdef MODULE
-	if (!aarch64_insn_patch_text_fn)
-		return -ENOENT;
-#endif
-	uintptr_t symbol_raw = kallsyms_lookup_name("find_user");
-	uintptr_t symbol_addr = fgp_unwrap_cfi_jt(symbol_raw);
-	uintptr_t symbol_cfi_jt = kallsyms_lookup_name("find_user.cfi_jt");
-	if (!symbol_addr)
-		return -ENOENT;
+	int ret;
 
-#ifdef MODULE
-	if (force_inline || !aarch64_insn_gen_branch_imm_fn) {
-		pr_info("%s: using Tier-2 find_user prologue inline detour (force_inline=%d)\n",
-			__func__, (int)force_inline);
-		return fgp_inline_hook_init(symbol_addr);
-	}
-#endif
-
-	/* Unwrap .cfi_jt so BL lands directly on gphook_find_user body */
-	uintptr_t hook_addr = fgp_unwrap_cfi_jt((uintptr_t)&gphook_find_user);
-	fgp_raw_hook_addr = hook_addr;
-	int ret = 0;
-
-#ifdef MODULE
-	ret = fgp_patch_orig_trampoline(symbol_addr);
-	if (ret) {
-		pr_info("%s: patch gp_orig_find_user trampoline failed: %d\n", __func__, ret);
-		return ret;
-	}
-#endif
-
+	fgp_raw_hook_addr = branch_target;
 	patched_callsite_count = 0;
+
 	for (unsigned int i = 0; i < ARRAY_SIZE(priority_syscall_groups); i++) {
 		ret = fgp_patch_syscall_group(&priority_syscall_groups[i],
-					      symbol_addr, symbol_cfi_jt, hook_addr);
+					      symbol_addr, symbol_cfi_jt, branch_target);
 		if (ret) {
 			pr_info("%s: patch %s failed: %d\n", __func__,
 				priority_syscall_groups[i].names[0], ret);
-			getpriority_hook_rollback();
-#ifdef MODULE
-			fgp_unpatch_orig_trampoline();
-			if (ret == -ERANGE || ret == -ENOENT) {
-				pr_info("%s: trying Tier-2 find_user prologue inline detour\n", __func__);
-				return fgp_inline_hook_init(symbol_addr);
-			}
-#endif
 			return ret;
 		}
 	}
@@ -490,36 +567,101 @@ static __init int getpriority_hook_init(void)
 			continue;
 
 		size_t sz = get_ksym_size(callsite, estimate_sz);
-		ret = fgp_try_patch_target(callsite, sz, symbol_addr, symbol_cfi_jt, hook_addr);
+		ret = fgp_try_patch_target(callsite, sz, symbol_addr, symbol_cfi_jt, branch_target);
 		if (ret == -ENOENT)
 			continue;
 		if (ret) {
 			pr_info("%s: patch compat %s failed: %d\n", __func__,
 				compat_priority_syscalls[i], ret);
-			getpriority_hook_rollback();
-#ifdef MODULE
-			fgp_unpatch_orig_trampoline();
-			if (ret == -ERANGE) {
-				pr_info("%s: trying Tier-2 find_user prologue inline detour\n", __func__);
-				return fgp_inline_hook_init(symbol_addr);
-			}
-#endif
 			return ret;
 		}
 	}
 
+	return 0;
+}
+
+static __init int getpriority_hook_init(void)
+{
+#ifdef MODULE
+	if (!aarch64_insn_patch_text_fn || !aarch64_insn_gen_branch_imm_fn)
+		return -ENOENT;
+#endif
+	uintptr_t symbol_raw = kallsyms_lookup_name("find_user");
+	uintptr_t symbol_addr = fgp_unwrap_cfi_jt(symbol_raw);
+	uintptr_t symbol_cfi_jt = kallsyms_lookup_name("find_user.cfi_jt");
+	if (!symbol_addr)
+		return -ENOENT;
+
+	/* Unwrap .cfi_jt so BL/BR lands directly on gphook_find_user body */
+	uintptr_t hook_addr = fgp_unwrap_cfi_jt((uintptr_t)&gphook_find_user);
+	int ret = 0;
+
+#ifdef MODULE
+	ret = fgp_patch_orig_trampoline(symbol_addr);
+	if (ret) {
+		pr_info("%s: patch gp_orig_find_user trampoline failed: %d\n", __func__, ret);
+		return ret;
+	}
+
+	if (!force_veneer) {
+		ret = fgp_patch_all_syscalls(symbol_addr, symbol_cfi_jt, hook_addr);
+		if (!ret) {
+			WRITE_ONCE(fgp_backend_type, FGP_BACKEND_RAW);
+			pr_info("%s: ok! raw-direct patched %u callsites (hook=0x%lx find_user=0x%lx)\n",
+				__func__, patched_callsite_count, hook_addr, symbol_addr);
+			return 0;
+		}
+		getpriority_hook_rollback();
+		if (ret != -ERANGE) {
+			fgp_unpatch_orig_trampoline();
+			return ret;
+		}
+		pr_info("%s: direct BL out of +/-128MB range, switching to Tier-2 core .text veneer\n",
+			__func__);
+	} else {
+		pr_info("%s: force_veneer=1, using Tier-2 core .text veneer\n", __func__);
+	}
+
+	/*
+	 * Tier-2 (> +/-128MB): install 24B pure-instruction veneer inside verified
+	 * dead linker alignment padding in [_stext, _etext), then patch every syscall
+	 * callsite with a single atomic 4-byte BL to the veneer.
+	 */
+	uintptr_t veneer_addr = 0;
+	ret = fgp_veneer_install(symbol_addr, hook_addr, &veneer_addr);
+	if (ret) {
+		fgp_unpatch_orig_trampoline();
+		return ret;
+	}
+
+	ret = fgp_patch_all_syscalls(symbol_addr, symbol_cfi_jt, veneer_addr);
+	if (ret) {
+		getpriority_hook_rollback();
+		fgp_synchronize_rcu_tasks();
+		fgp_unpatch_veneer();
+		fgp_unpatch_orig_trampoline();
+		return ret;
+	}
+
+	WRITE_ONCE(fgp_backend_type, FGP_BACKEND_RAW_VENEER);
+	pr_info("%s: ok! raw-veneer patched %u callsites (veneer=0x%lx -> hook=0x%lx find_user=0x%lx)\n",
+		__func__, patched_callsite_count, veneer_addr, hook_addr, symbol_addr);
+	return 0;
+#else
+	ret = fgp_patch_all_syscalls(symbol_addr, symbol_cfi_jt, hook_addr);
+	if (ret) {
+		getpriority_hook_rollback();
+		return ret;
+	}
 	WRITE_ONCE(fgp_backend_type, FGP_BACKEND_RAW);
 	pr_info("%s: ok! patched %u callsites (hook=0x%lx find_user=0x%lx)\n",
 		__func__, patched_callsite_count, hook_addr, symbol_addr);
 	return 0;
+#endif
 }
 
 static int getpriority_hook_exit(void)
 {
-#ifdef MODULE
-	if (fgp_inline_active)
-		return fgp_inline_hook_exit();
-#endif
 	if (!patched_callsite_count)
 		return 0;
 

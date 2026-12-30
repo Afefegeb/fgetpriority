@@ -59,10 +59,12 @@
 #define FGP_MAX_TARGET_WORDS     (((APPID_COUNT + 1U) + FGP_WORD_BITS - 1U) / FGP_WORD_BITS)
 #define FGP_DEFAULT_TARGET_WORDS 16U
 
-/* Hook backend identifier */
+/* Hook backend identifier (bits [1:0] = legacy kind; bits [6:5] in FGP_STAT_PACKED carry high bits [3:2]) */
 #define FGP_BACKEND_NONE         0U
 #define FGP_BACKEND_RAW          1U
 #define FGP_BACKEND_KPROBE       2U
+#define FGP_BACKEND_KPM          3U
+#define FGP_BACKEND_RAW_VENEER   5U /* Low 2 bits = 1 (backward-compat "raw" for old fgpctl), bit 2 = veneer */
 
 /* Target policy modes */
 #define FGP_MODE_BLACKLIST       0U /* Hide only appIds in hidden bitmap */
@@ -734,9 +736,12 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 				u32 cur_mode = (u32)act->slot_mode[slot];
 				u32 pcnt = (act->active_profiles > 255U) ? 255U : act->active_profiles;
 
-				res = (READ_ONCE(fgp_backend_type) & 0x3U) |
+				u32 btype = READ_ONCE(fgp_backend_type);
+
+				res = (btype & 0x3U) |
 				      ((cur_mode & 0x3U) << 2) |
 				      ((act->caller_mode & 0x1U) << 4) |
+				      (((btype >> 2) & 0x3U) << 5) |
 				      ((act->flags & FGP_FLAG_MASK) << 8) |
 				      ((pcnt & 0xFFU) << 16);
 				ok = true;

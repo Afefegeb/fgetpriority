@@ -771,7 +771,7 @@ static int cmd_status(void)
 	uint32_t iso_mapped = 0;
 	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_ISO_COUNT, 0, &iso_mapped);
 
-	uint32_t btype = packed & 0x3U;
+	uint32_t btype = (packed & 0x3U) | (((packed >> 5) & 0x3U) << 2);
 	uint32_t mode = (packed >> 2) & 0x3U;
 	uint32_t cmode = (packed >> 4) & 0x1U;
 	uint32_t flags = (packed >> 8) & 0x1FU;
@@ -781,6 +781,8 @@ static int cmd_status(void)
 	const char *backend = "unknown";
 	if (btype == 1U)
 		backend = "raw";
+	else if (btype == 5U)
+		backend = "raw-veneer";
 	else if (btype == 2U)
 		backend = "kprobe";
 	else if (btype == 3U)

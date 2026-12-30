@@ -19,6 +19,7 @@
       status_paused: "内核已加载（保护已暂停）",
       status_offline: "内核模块未加载",
       backend_raw: "Raw 分支热补丁",
+      backend_raw_veneer: "Raw 跳板热补丁",
       backend_kprobe: "Kprobe 回退模式",
       backend_kpm: "KernelPatch (KPM)",
       backend_none: "离线",
@@ -140,6 +141,7 @@
       status_paused: "Module Loaded (Paused)",
       status_offline: "Kernel Module Offline",
       backend_raw: "Raw Branch Patch",
+      backend_raw_veneer: "Raw Veneer Patch",
       backend_kprobe: "Kprobe Fallback",
       backend_kpm: "KernelPatch (KPM)",
       backend_none: "Offline",
@@ -566,11 +568,13 @@
 
     const backendLabel = k.backend === "raw"
       ? t("backend_raw")
-      : k.backend === "kprobe"
-        ? t("backend_kprobe")
-        : k.backend === "kpm"
-          ? t("backend_kpm")
-          : t("backend_none");
+      : k.backend === "raw-veneer"
+        ? t("backend_raw_veneer")
+        : k.backend === "kprobe"
+          ? t("backend_kprobe")
+          : k.backend === "kpm"
+            ? t("backend_kpm")
+            : t("backend_none");
 
     const modeNames = {
       0: t("mode_blacklist_title"),

@@ -65,10 +65,10 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
 #define FGP_AARCH64_BTI_MASK	0xffffff3fU
 #define FGP_AARCH64_BTI_VAL	0xd503241fU
 #define FGP_AARCH64_BR_X16	0xd61f0200U
-#define FGP_AARCH64_RET_X16	0xd65f0200U
 
-#define FGP_INLINE_PROLOGUE_INSNS 6U
-#define FGP_INLINE_PROLOGUE_BYTES (FGP_INLINE_PROLOGUE_INSNS * sizeof(uint32_t))
+#define FGP_VENEER_INSNS	6U
+#define FGP_VENEER_BYTES	(FGP_VENEER_INSNS * sizeof(uint32_t))
+#define FGP_VENEER_SLOT_STRIDE	32U
 
 /* Emit 4-instruction 64-bit immediate materialization into general register rd (0..30). */
 static inline void fgp_arm64_emit_mov64(uint32_t *out, uint32_t rd, uint64_t val)
@@ -81,118 +81,23 @@ static inline void fgp_arm64_emit_mov64(uint32_t *out, uint32_t rd, uint64_t val
 }
 
 /*
- * Decode PC-relative branch target for any A64 direct/conditional branch.
- * Returns true and stores destination in *target_out if `insn` is a PC-relative branch.
+ * Emit a 24-byte pure-instruction long-range veneer (BTI-c + XOM compatible):
+ *   bti c
+ *   movz/movk x16, #target
+ *   br x16
+ * Contains zero inline literal data (.quad) and preserves x30 (LR), so callers
+ * invoke it via a single atomic 4-byte BL and callee returns directly to caller.
  */
-static inline bool fgp_arm64_decode_branch_target(uintptr_t pc, uint32_t insn, uintptr_t *target_out)
+static inline void fgp_arm64_build_veneer(uint32_t out[FGP_VENEER_INSNS], uint64_t target)
 {
-	int64_t off;
-
-	if ((insn & 0x7c000000U) == 0x14000000U) {
-		/* B / BL: signed imm26 << 2 */
-		int32_t imm26 = (int32_t)(insn & 0x03ffffffU);
-		if (imm26 & 0x02000000)
-			imm26 |= (int32_t)0xfc000000U;
-		off = (int64_t)imm26 << 2;
-		*target_out = (uintptr_t)((int64_t)pc + off);
-		return true;
-	}
-	if ((insn & 0xff000010U) == 0x54000000U || (insn & 0x7e000000U) == 0x34000000U) {
-		/* B.cond / CBZ / CBNZ: signed imm19 << 2 */
-		int32_t imm19 = (int32_t)((insn >> 5) & 0x7ffffU);
-		if (imm19 & 0x00040000)
-			imm19 |= (int32_t)0xfff80000U;
-		off = (int64_t)imm19 << 2;
-		*target_out = (uintptr_t)((int64_t)pc + off);
-		return true;
-	}
-	if ((insn & 0x7e000000U) == 0x36000000U) {
-		/* TBZ / TBNZ: signed imm14 << 2 */
-		int32_t imm14 = (int32_t)((insn >> 5) & 0x3fffU);
-		if (imm14 & 0x00002000)
-			imm14 |= (int32_t)0xffffc000U;
-		off = (int64_t)imm14 << 2;
-		*target_out = (uintptr_t)((int64_t)pc + off);
-		return true;
-	}
-	return false;
+	out[0] = FGP_AARCH64_BTI_C;
+	fgp_arm64_emit_mov64(&out[1], 16U, target);
+	out[5] = FGP_AARCH64_BR_X16;
 }
 
-/*
- * Validate and relocate one stolen A64 prologue instruction from `orig_pc` into `out`.
- * - Position-independent instructions (HINT/BTI/PACIASP, MRS, ALU, stack/reg loads & stores)
- *   are copied verbatim (1 instruction).
- * - ADR / ADRP are relocated to 4-instruction movz/movk sequences (rejecting Rd == x16).
- * - All PC-relative branches, literal loads, exception/system-write instructions are rejected
- *   so Tier-2 inline hook cleanly declines rather than risking mis-relocation.
- * Returns number of emitted instructions (1 or 4), or -EOPNOTSUPP on unsafe instruction.
- */
-static inline int fgp_arm64_relocate_prologue_insn(uintptr_t orig_pc, uint32_t insn,
-						   uint32_t *out, unsigned int cap)
+static inline bool fgp_arm64_is_padding_insn(uint32_t insn)
 {
-	/* Unallocated / UDF (op0 = 0000) */
-	if ((insn & 0x1e000000U) == 0x00000000U)
-		return -EOPNOTSUPP;
-
-	/* Branches, Exception Generating and System instructions: op0 = 101x */
-	if ((insn & 0x1c000000U) == 0x14000000U) {
-		/* Allow HINT family (NOP, BTI, PACIASP, PACIBSP, etc.) and MRS (e.g. sp_el0/tpidr_el1) */
-		if ((insn & 0xfffff01fU) == 0xd503201fU ||
-		    ((insn & 0xfff00000U) == 0xd5300000U && (insn & 0x1fU) != 16U)) {
-			if (cap < 1U)
-				return -ENOSPC;
-			out[0] = insn;
-			return 1;
-		}
-		return -EOPNOTSUPP;
-	}
-
-	/* PC-relative literal loads (LDR literal / LDRSW literal / PRFM literal / FP literal) */
-	if ((insn & 0x3b000000U) == 0x18000000U)
-		return -EOPNOTSUPP;
-
-	/* Reserve x16 for trampoline jump-back: decline any non-HINT instruction writing Rd=x16 or LDP/LDXP Rt2=x16 */
-	if ((insn & 0x1fU) == 16U)
-		return -EOPNOTSUPP;
-	if (((insn & 0x3e400000U) == 0x28400000U || (insn & 0x3f600000U) == 0x08600000U) &&
-	    ((insn >> 10) & 0x1fU) == 16U)
-		return -EOPNOTSUPP;
-
-	/* ADR / ADRP: relocate to position-independent 4-insn movz/movk */
-	if ((insn & 0x1f000000U) == 0x10000000U) {
-		uint32_t rd = insn & 0x1fU;
-		uint32_t immlo = (insn >> 29) & 0x3U;
-		uint32_t immhi = (insn >> 5) & 0x7ffffU;
-		int64_t imm21 = (int64_t)((immhi << 2) | immlo);
-		uint64_t target;
-
-		if (imm21 & (1LL << 20))
-			imm21 |= ~((1LL << 21) - 1LL);
-
-		if (rd == 31U) {
-			/* ADR/ADRP XZR is an architectural NOP */
-			if (cap < 1U)
-				return -ENOSPC;
-			out[0] = FGP_AARCH64_NOP;
-			return 1;
-		}
-
-		if (insn & 0x80000000U)
-			target = ((uint64_t)orig_pc & ~0xfffULL) + (uint64_t)(imm21 << 12); /* ADRP */
-		else
-			target = (uint64_t)orig_pc + (uint64_t)imm21; /* ADR */
-
-		if (cap < 4U)
-			return -ENOSPC;
-		fgp_arm64_emit_mov64(out, rd, target);
-		return 4;
-	}
-
-	/* All remaining A64 instructions (ALU imm/reg, stack/base-reg loads & stores) are PC-independent */
-	if (cap < 1U)
-		return -ENOSPC;
-	out[0] = insn;
-	return 1;
+	return insn == 0U || insn == FGP_AARCH64_NOP;
 }
 
 /*
