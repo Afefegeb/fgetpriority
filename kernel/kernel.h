@@ -37,6 +37,7 @@
 #endif
 #include <linux/compiler.h>
 #include <linux/cred.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/ioprio.h>
 #include <linux/kernel.h>

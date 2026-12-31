@@ -190,9 +190,14 @@ static noinline uintptr_t fgp_unwrap_cfi_jt(uintptr_t addr);
 static uintptr_t synchronize_rcu_tasks_fn = 0x0;
 static __nocfi void fgp_synchronize_rcu_tasks(void)
 {
-	if (synchronize_rcu_tasks_fn)
+	if (synchronize_rcu_tasks_fn) {
 		((void (*)(void))synchronize_rcu_tasks_fn)();
-	synchronize_rcu();
+		synchronize_rcu();
+	} else {
+		/* Fallback when CONFIG_TASKS_RCU is absent on stripped kernels */
+		synchronize_rcu();
+		msleep(20);
+	}
 }
 
 static int bootstrap_module(void)

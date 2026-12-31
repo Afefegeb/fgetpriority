@@ -182,6 +182,9 @@ static void fgp_unpatch_orig_trampoline(void)
 	gp_orig_stub_insns = 0;
 }
 
+#define FGP_VENEER_MAX_GAP_BYTES	(2UL << 20) /* Support up to 2MB SEGMENT_ALIGN kernels */
+#define FGP_VENEER_MAX_SCAN_BYTES	65536U      /* Cap backward scan per region to 64KB */
+
 struct fgp_addr_range {
 	uintptr_t start;
 	uintptr_t end;
@@ -191,13 +194,19 @@ struct fgp_veneer_ctx {
 	uintptr_t stext;
 	uintptr_t etext;
 	uintptr_t anchor;
-	struct fgp_addr_range excl[4];
+	struct fgp_addr_range excl[5];
 	unsigned int excl_cnt;
 };
 
 static void fgp_veneer_add_excl(struct fgp_veneer_ctx *ctx, uintptr_t start, uintptr_t end)
 {
-	if (!start || !end || end <= start || ctx->excl_cnt >= ARRAY_SIZE(ctx->excl))
+	if (!start || start >= ctx->etext || ctx->excl_cnt >= ARRAY_SIZE(ctx->excl))
+		return;
+	if (!end) {
+		/* Conservative fallback when *_start exists without *_end */
+		end = (ctx->etext - start < 65536U) ? ctx->etext : (start + 65536U);
+	}
+	if (end <= start)
 		return;
 	ctx->excl[ctx->excl_cnt].start = start;
 	ctx->excl[ctx->excl_cnt].end = end;
@@ -219,7 +228,8 @@ static bool fgp_is_empty_symbol_gap(uintptr_t gap_start, uintptr_t gap_end)
 {
 	unsigned long sz = 0, off = 0;
 
-	if (!gap_start || !gap_end || gap_end <= gap_start || (gap_end - gap_start) > 65536U)
+	if (!gap_start || !gap_end || gap_end <= gap_start ||
+	    (gap_end - gap_start) > FGP_VENEER_MAX_GAP_BYTES)
 		return false;
 	if (!kallsyms_lookup_size_offset(gap_start, &sz, &off))
 		return false;
@@ -227,21 +237,17 @@ static bool fgp_is_empty_symbol_gap(uintptr_t gap_start, uintptr_t gap_end)
 }
 
 /*
- * Scan backwards inside [gap_start, gap_end) on 32-byte aligned boundaries for a
- * verified unused linker alignment padding slot:
- *   - Window [slot - lead_guard, slot + 32) lies strictly inside [gap_start, gap_end),
- *     strictly outside all excluded special sections (pKVM hyp, idmap, KPTI tramp).
- *   - Every 32-bit word in [slot - lead_guard, slot + 32) matches one uniform padding
- *     fill word (0x00000000 UDF#0 or 0xd503201f NOP).
- *   - When require_sym_end_at_etext is true (5.10/5.15 .got-aware tail), kallsyms must
- *     confirm no symbol starts within lead_guard bytes before slot or anywhere up to _etext.
+ * Single-pass backward scan inside [gap_start, gap_end) (capped to the final 64KB)
+ * on 32-byte aligned boundaries requiring every word in [slot - lead_guard, slot + 32)
+ * to match `want_fill` exactly (0x00000000 UDF#0 preferred, NOP as fallback).
  */
-static bool fgp_veneer_scan_range(const struct fgp_veneer_ctx *ctx,
-				  uintptr_t gap_start, uintptr_t gap_end,
-				  size_t lead_guard, bool require_sym_end_at_etext,
-				  uintptr_t *slot_out, uint32_t *fill_out)
+static bool fgp_veneer_scan_range_fill(const struct fgp_veneer_ctx *ctx,
+				       uintptr_t gap_start, uintptr_t gap_end,
+				       size_t lead_guard, bool require_sym_end_at_etext,
+				       uint32_t want_fill, uintptr_t *slot_out)
 {
 	constexpr ptrdiff_t bl_max_delta = (1L << 25) * sizeof(uint32_t);
+	uintptr_t scan_floor = gap_start;
 	uintptr_t slot;
 
 	if (!gap_start || !gap_end || gap_end <= gap_start)
@@ -250,14 +256,14 @@ static bool fgp_veneer_scan_range(const struct fgp_veneer_ctx *ctx,
 		return false;
 	if ((gap_end - gap_start) < lead_guard + FGP_VENEER_SLOT_STRIDE)
 		return false;
+	if ((gap_end - gap_start) > FGP_VENEER_MAX_SCAN_BYTES)
+		scan_floor = gap_end - FGP_VENEER_MAX_SCAN_BYTES;
 
 	slot = (gap_end - FGP_VENEER_SLOT_STRIDE) & ~(uintptr_t)(FGP_VENEER_SLOT_STRIDE - 1U);
-	while (slot >= gap_start + lead_guard) {
+	while (slot >= scan_floor + lead_guard) {
 		uintptr_t win_start = slot - lead_guard;
 		uintptr_t win_end = slot + FGP_VENEER_SLOT_STRIDE;
 		uintptr_t p;
-		uint32_t fill = 0;
-		bool first = true;
 		bool ok = true;
 
 		if (fgp_veneer_overlaps_excl(ctx, win_start, win_end))
@@ -276,26 +282,14 @@ static bool fgp_veneer_scan_range(const struct fgp_veneer_ctx *ctx,
 
 		for (p = win_start; p < win_end; p += sizeof(uint32_t)) {
 			uint32_t w = 0;
-			if (copy_from_kernel_nofault(&w, (void *)p, sizeof(w))) {
-				ok = false;
-				break;
-			}
-			if (first) {
-				if (!fgp_arm64_is_padding_insn(w)) {
-					ok = false;
-					break;
-				}
-				fill = w;
-				first = false;
-			} else if (w != fill) {
+			if (copy_from_kernel_nofault(&w, (void *)p, sizeof(w)) || w != want_fill) {
 				ok = false;
 				break;
 			}
 		}
 
-		if (ok && !first) {
+		if (ok) {
 			*slot_out = slot;
-			*fill_out = fill;
 			return true;
 		}
 
@@ -305,6 +299,28 @@ next_slot:
 		slot -= FGP_VENEER_SLOT_STRIDE;
 	}
 
+	return false;
+}
+
+/*
+ * Two-pass linker alignment scanner: strictly prefer pure 0x00000000 (UDF #0,
+ * impossible as live executable code) and only fall back to NOP fill if absent.
+ */
+static bool fgp_veneer_scan_range(const struct fgp_veneer_ctx *ctx,
+				  uintptr_t gap_start, uintptr_t gap_end,
+				  size_t lead_guard, bool require_sym_end_at_etext,
+				  uintptr_t *slot_out, uint32_t *fill_out)
+{
+	if (fgp_veneer_scan_range_fill(ctx, gap_start, gap_end, lead_guard,
+				       require_sym_end_at_etext, 0U, slot_out)) {
+		*fill_out = 0U;
+		return true;
+	}
+	if (fgp_veneer_scan_range_fill(ctx, gap_start, gap_end, lead_guard,
+				       require_sym_end_at_etext, FGP_AARCH64_NOP, slot_out)) {
+		*fill_out = FGP_AARCH64_NOP;
+		return true;
+	}
 	return false;
 }
 
@@ -325,6 +341,8 @@ static int fgp_veneer_install(uintptr_t anchor_addr, uintptr_t hook_addr, uintpt
 	uintptr_t idmap_end = kallsyms_lookup_name("__idmap_text_end");
 	uintptr_t tramp_start = kallsyms_lookup_name("__entry_tramp_text_start");
 	uintptr_t tramp_end = kallsyms_lookup_name("__entry_tramp_text_end");
+	uintptr_t hib_start = kallsyms_lookup_name("__hibernate_exit_text_start");
+	uintptr_t hib_end = kallsyms_lookup_name("__hibernate_exit_text_end");
 	uintptr_t slot = 0;
 	uint32_t orig_fill = 0;
 	bool found = false;
@@ -348,6 +366,7 @@ static int fgp_veneer_install(uintptr_t anchor_addr, uintptr_t hook_addr, uintpt
 	fgp_veneer_add_excl(&ctx, hyp_start, hyp_end);
 	fgp_veneer_add_excl(&ctx, idmap_start, idmap_end);
 	fgp_veneer_add_excl(&ctx, tramp_start, tramp_end);
+	fgp_veneer_add_excl(&ctx, hib_start, hib_end);
 
 	/* Gap 1 (6.1~6.18 primary): [__hyp_text_end, _etext) pure SEGMENT_ALIGN tail */
 	if (!found && fgp_is_empty_symbol_gap(hyp_end, ctx.etext)) {
@@ -375,14 +394,15 @@ static int fgp_veneer_install(uintptr_t anchor_addr, uintptr_t hook_addr, uintpt
 
 	/* Gap 4 (5.10/5.15 .got-aware _etext tail): require >= 128B contiguous uniform tail */
 	if (!found) {
-		uintptr_t floor = (ctx.etext > 65536U && ctx.etext - 65536U > ctx.stext)
-			? (ctx.etext - 65536U) : ctx.stext;
+		uintptr_t floor = (ctx.etext > FGP_VENEER_MAX_SCAN_BYTES &&
+				   ctx.etext - FGP_VENEER_MAX_SCAN_BYTES > ctx.stext)
+			? (ctx.etext - FGP_VENEER_MAX_SCAN_BYTES) : ctx.stext;
+		for (i = 0; i < ctx.excl_cnt; i++) {
+			if (ctx.excl[i].end > floor && ctx.excl[i].end < ctx.etext)
+				floor = ctx.excl[i].end;
+		}
 		if (hyp_end && hyp_end < ctx.etext && hyp_end > floor)
 			floor = hyp_end;
-		if (idmap_end && idmap_end < ctx.etext && idmap_end > floor)
-			floor = idmap_end;
-		if (tramp_end && tramp_end < ctx.etext && tramp_end > floor)
-			floor = tramp_end;
 
 		found = fgp_veneer_scan_range(&ctx, floor, ctx.etext, 96U, true, &slot, &orig_fill);
 		if (found)
