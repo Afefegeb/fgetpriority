@@ -1,3 +1,23 @@
+## v0.1.9 (versionCode 14)
+
+### 中文说明
+- **突破 ARM64 `±128 MB` 直跳限制：`.ko` 瘦身 + Tier-2 核心 `.text` 链接对齐跳板 (`raw-veneer`)**：
+  - 将 `fgp_states[2]`、`fgp_iso_host`、`fgp_seen_slots` 改为 `kvzalloc()` 动态分配，大幅压缩 `.ko` 静态加载体积（~40 KB），优先留在 `module_direct_base` ±128 MB 窗口内走 Tier-1 直接 `BL`
+  - 当因其他内核模块过多导致 `.ko` 掉出 ±128 MB 时，自动切入 **Tier-2 (`raw-veneer`)**：在 `[_stext, _etext)` 经多层符号与禁区校验的死区对齐填充（支持 64 KB / 2 MB `SEGMENT_ALIGN`，优先纯 `0x00000000` `UDF #0`，严格排除 pKVM hyp / idmap / hibernate_exit / KPTI tramp 及缺失尾符号的保守区段）写入 24 字节纯指令跳板（`bti c; movz/movk×3 x16; br x16`，BTI + XOM 双兼容、零新增未导出分配符号、零 `/proc/vmallocinfo` 孤儿 RX 页），全部 4 个优先级系统调用点仍保持**单条 4 字节原子 `BL`**（零 `PREEMPT=y` 抢占窗口、零 ftrace 冲突、零 `find_user` 全局污染，实机压测隐藏目标与不存在 UID 耗时几乎一致 `193 ns` vs `191 ns`，彻底避免回退 Kprobe 带来的 10–15 倍延迟侧信道）
+  - 热卸载接入 `synchronize_rcu_tasks()`（缺失时降级 `synchronize_rcu()` + `msleep(20)`），同时加固 Tier-1 与 Tier-2 热重载/卸载安全性并 100% 归零复原跳板
+  - 新增向后兼容的 `FGP_BACKEND_RAW_VENEER` 状态识别：`fgpctl status` 返回 `"backend":"raw-veneer"`，WebUI 独立显示「Raw 跳板热补丁」（无 Kprobe 侧信道警告），支持模块参数 `force_veneer=1` 强制验证
+- **实验性非 GKI KernelPatch (`.kpm`) 后端支持**：
+  - 新增独立 `kpm/` 驱动与独立 CI 构建（Actions 产物提供，不混入 GKI Release，详见 `kpm/README.md`），兼容 Linux 4.9 ~ 6.18 + APatch/FolkPatch，完善用户态 `fgpctl`、`service.sh`、`customize.sh` 与 WebUI 对接（4.9 实机验证通过）
+
+### English
+- **Overcome ARM64 `±128 MB` branch limit: `.ko` footprint shrink + Tier-2 core `.text` alignment veneer (`raw-veneer`)**:
+  - Dynamically allocate `fgp_states[2]`, `fgp_iso_host`, and `fgp_seen_slots` via `kvzalloc()`, shrinking `.ko` static footprint (~40 KB) so more devices stay inside `module_direct_base` for Tier-1 direct `BL`
+  - When excessive vendor LKMs push `fgetpriority.ko` beyond `±128 MB`, automatically activate **Tier-2 (`raw-veneer`)**: write a 24-byte pure-instruction veneer (`bti c; movz/movk×3 x16; br x16` — BTI + XOM compatible, zero extra unexported allocator symbols, zero `/proc/vmallocinfo` orphan RX pages) into verified dead linker alignment padding inside `[_stext, _etext)` (supports 64 KB / 2 MB `SEGMENT_ALIGN`, strictly prefers `0x00000000` `UDF #0`, excludes pKVM hyp / idmap / hibernate_exit / KPTI tramp with conservative fallback when end symbols are absent), while keeping every syscall hook a **single atomic 4-byte `BL`** (zero `PREEMPT=y` preemption window, zero ftrace conflict, zero global `find_user` overhead; live benchmarked at `193 ns` hidden vs `191 ns` absent — eliminating Kprobe's 10–15x BRK timing side-channel)
+  - Use `synchronize_rcu_tasks()` (with `synchronize_rcu()` + `msleep(20)` fallback) on unload to harden both Tier-1 and Tier-2 hot `rmmod` and cleanly zero-restore the veneer
+  - Add backward-compatible `FGP_BACKEND_RAW_VENEER` status reporting (`"backend":"raw-veneer"` in `fgpctl status`, "Raw Veneer Patch" badge in WebUI without Kprobe warning) and `force_veneer=1` module parameter for live testing
+- **Experimental non-GKI KernelPatch (`.kpm`) backend support**:
+  - Add standalone `kpm/` driver with isolated CI artifacts (see `kpm/README.md`, not bundled into GKI releases) supporting Linux 4.9–6.18 + APatch/FolkPatch, with full `fgpctl`, `service.sh`, `customize.sh`, and WebUI integration (verified live on Linux 4.9)
+
 ## v0.1.8 (versionCode 13)
 
 ### 中文说明
