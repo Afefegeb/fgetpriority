@@ -13,13 +13,14 @@
   - 内核支持动态无上限去重策略槽位（二维压缩位图、`O(1)` 无锁查表），不同调用者可独立使用各自的黑/白名单规则且内存极省。
 - **一致性与安全默认项**：
   - **SDK 沙盒精准归属（`20000..29999`，默认开启）**：内核按 AOSP 固定偏移（`host_app = appId - 10000`）直接继承宿主应用对应的策略槽与免过滤状态，并始终放行对宿主自身的查询，避免主进程与沙盒反差。
-  - **隔离进程宿主归属（`90000..99999`，默认开启，GKI 零 Zygisk）**：内核维护支持多用户隔离的无锁宿主映射表（优先实时 `app_zygote` 父进程继承，未映射时安全直通不误杀），GKI 下通过纯内核被动监听 Zygote `AF_UNIX` 通道（`security_socket_sendmsg` / `sock_sendmsg` 双保险 + 4 槽有状态 `StreamParser` + 4 阶段 `inflight` 安全热卸载）与异步 VMA + `cmdline` 存量补扫实现零竞态归属——**无需 Zygisk、热加载免软重启**，且 GKI 安装时默认关闭并移除 `zygisk/` 目录，不会出现在 Zygisk 已加载模块列表中（若在 Kprobe 回退等场景需要旧版 Zygisk 桥，可先创建 `/data/adb/fgetpriority/enable_zygisk` 后重刷；非 GKI/KPM 安装默认保留 Zygisk 桥兜底）。
+  - **隔离进程宿主归属（`90000..99999`，默认开启，GKI 零 Zygisk）**：由随包内置的 **[KShunt](https://github.com/Afefegeb/KShunt)** 内核底座统一驱动——结合多用户隔离无锁宿主表（优先实时 `app_zygote` 父进程继承，未映射安全直通）、被动 Zygote `AF_UNIX` 嗅探（`security_socket_sendmsg` / `sock_sendmsg` + 4 槽有状态 `StreamParser` + 4 阶段 `inflight` 安全热卸载）与异步 VMA + `cmdline` 存量补扫——**无需 Zygisk、热加载免软重启**，且 GKI 安装时默认移除 `zygisk/` 目录不出现在 Zygisk 模块列表（非 GKI/KPM 保持自动保留 Zygisk 桥兜底）。
+  - **cgroup UID 目录隐藏（`/sys/fs/cgroup/uid_*` · 预览/按需开启）**：已基于 KShunt 共享 4 钩子 VFS 链（`iterate_dir`、`filename_lookup`、`do_filp_open`、`path_openat`）与 superblock 魔数快筛 + 纯 `d_parent` 回溯完成接入；当前内核侧默认静默（可通过加载参数 `enable_cgroup=1` 体验），待 `FuseVeil` 同步迁入 `KShunt` 后正式默认开启，确保与旧版 `FuseVeil` 零冲突共存。
   - 跨用户过滤（`userId !=`）默认关闭，按需在 WebUI 开启；非应用目标 UID 保持正常可见。
   - 双缓冲影子状态 + 原子事务提交（`TX_BEGIN` / `TX_COMMIT`），重载或保存配置期间不会产生临时全隐藏或半更新状态。
-- **低开销内核 Hook**：
-  - **Raw 分支热补丁（Tier-1 优先）**：仅原地改写 4 个优先级系统调用内的单条 4 字节 `bl find_user` 指令，零异常开销；支持解包 Clang CFI/BTI `.cfi_jt` 跳表桩与 LTO 薄包装函数，热路径采用 64 字节缓存行对齐与无分支算术查表。
-  - **核心 `.text` 对齐尾隙跳板（Tier-2 `raw-veneer`）**：当因其他内核模块过多导致 `.ko` 超出 ARM64 `BL` ±128MB 范围时，自动在 `[_stext, _etext)` 经严格符号与禁区校验的死区对齐填充内写入 24 字节纯指令跳板（`bti c; movz/movk×3 x16; br x16`，BTI + XOM 双兼容、零 `/proc/vmallocinfo` 孤儿 RX 页），仍保持全部系统调用点为单条 4 字节原子 `BL`，并配合 `synchronize_rcu_tasks()` 实现安全热卸载。
-  - **Kprobe 自动兜底（Tier-3）**：仅在直跳与跳板均不可用时，回退到限定优先级系统调用（含原生 64 位与 32 位 compat）的 `find_user` kprobe（注意：Kprobe 的 BRK 异常陷入可能带来耗时侧信道差异，回退时 WebUI 状态栏会显示可点击的警示图标说明）。
+- **KShunt 共享 Hook 引擎与低开销内核钩子**：
+  - **随包内置 [KShunt](https://github.com/Afefegeb/KShunt) 底座（`kshunt.ko`）**：无需额外刷入第三方底座 zip，启动脚本 `kshunt_boot.sh` 通过全局 `flock` 串行加载并自动在已装模块间优选最高版本 `kshunt.ko`（内置 `.boot_guard` 防循环重启熔断）；`fgetpriority.ko` 在运行时通过 `kallsyms` 无链接绑定（零 `CONFIG_MODVERSIONS` 跨模块符号依赖、全 `__nocfi` 兼容 kCFI）。
+  - **Raw 分支热补丁 + 共享 32 槽 Veneer 与 BTI 返回中继（首选）**：仅原地改写 4 个优先级系统调用内的单条 4 字节 `bl find_user` 指令；超出 `±128MB` 时自动经由 KShunt 在核心 `[_stext, _etext)` 死区对齐填充内维护的 32B 纯指令跳板 + BTI 安全返回中继完成零异常跳转与 4 阶段安全热卸载。
+  - **Kprobe 自动兜底**：若未加载 `kshunt.ko` 或 Raw 补丁不可用，自动降级为独立限定优先级系统调用（含原生 64 位与 32 位 compat）的 `find_user` kprobe（回退时 WebUI 状态栏会显示可点击的警示图标说明）。
 - **HMA-OSS 规则同步与自动监听**：
   - 内置原生 `fgp_sync` 编译器与零轮询 `inotify` 事件监听，当本机 [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) 配置（`config.json` / `preset_cache_v2.json`）或已安装应用 UID（`/data/system/packages.list`）变化时自动同步内核规则，同时完整保留用户手动开关与全局叠加隐藏项（可在 WebUI 随时开关）。
   - WebUI 同时支持一键读取本机配置、离线导入/粘贴 JSON 与实时同步状态展示。

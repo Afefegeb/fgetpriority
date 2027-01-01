@@ -148,7 +148,7 @@ filter_isolated=1
 filter_sandbox=1
 hide_cross_user=0
 require_seccomp=1
-hide_cgroup=1
+hide_cgroup=0
 auto_allow_system=1
 hma_auto_sync=$_auto
 EOF
@@ -215,7 +215,7 @@ compile_and_apply() {
 	filter_sandbox=1
 	hide_cross_user=0
 	require_seccomp=1
-	hide_cgroup=1
+	hide_cgroup=0
 	auto_allow_system=1
 
 	while IFS= read -r line; do

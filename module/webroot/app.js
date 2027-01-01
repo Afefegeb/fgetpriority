@@ -43,8 +43,8 @@
       badge_legacy: "严格",
       mode_all_desc: "无需勾选名单，直接隐藏除自身外的全部普通应用。易被全量扫描识别，仅作旧模式兼容。",
       sec_uid_rules: "UID 防检测与隔离策略",
-      opt_cgroup_title: "隐藏 cgroup UID 目录 (/sys/fs/cgroup/uid_*)",
-      opt_cgroup_desc: "默认开启：通过 KShunt 共享 VFS 链按当前 UID 策略隐藏 cgroupfs/cgroup2 中的 uid_<n> 目录（可与 FuseVeil 无冲突共存）",
+      opt_cgroup_title: "隐藏 cgroup UID 目录 (/sys/fs/cgroup/uid_* · 预览)",
+      opt_cgroup_desc: "内核侧当前默认静默（需加载参数 enable_cgroup=1 激活 KShunt 共享 VFS 链），待 FuseVeil 接入 KShunt 后正式默认开启，确保与旧版 FuseVeil 零冲突",
       opt_isolated_title: "过滤隔离进程调用者 (90000–99999)",
       opt_isolated_desc: "默认开启：GKI 下由纯内核被动监听 Zygote 通道并自动补扫已运行进程（零 Zygisk、无需软重启）；非 GKI/KPM 保留 Zygisk 桥兜底，未映射时安全直通",
       opt_sandbox_title: "过滤 SDK 沙盒调用者 (20000–29999)",
@@ -167,8 +167,8 @@
       badge_legacy: "Strict",
       mode_all_desc: "Hides all regular apps except self with no list needed. Detectable by full-range scans.",
       sec_uid_rules: "UID Anti-Detection & Isolation",
-      opt_cgroup_title: "Hide cgroup UID Directories (/sys/fs/cgroup/uid_*)",
-      opt_cgroup_desc: "On by default: hides uid_<n> entries in cgroupfs/cgroup2 via KShunt shared VFS chain using the exact same UID policy (coexists cleanly with FuseVeil).",
+      opt_cgroup_title: "Hide cgroup UID Directories (/sys/fs/cgroup/uid_* · Preview)",
+      opt_cgroup_desc: "Silent in kernel by default (requires module param enable_cgroup=1 to attach KShunt's shared VFS chain); kept opt-in until FuseVeil migrates to KShunt for zero conflict.",
       opt_isolated_title: "Filter Isolated Callers (90000-99999)",
       opt_isolated_desc: "On by default: pure-kernel Zygote sniffer + catch-up scan on GKI (zero Zygisk, no soft reboot needed); legacy Zygisk bridge kept for non-GKI/KPM. Host-self allowed; unmapped fails safe.",
       opt_sandbox_title: "Filter SDK Sandbox Callers (20000-29999)",
@@ -279,7 +279,7 @@
     filter_sandbox: true,
     hide_cross_user: false,
     require_seccomp: true,
-    hide_cgroup: true,
+    hide_cgroup: false,
     auto_allow_system: true,
     hma_auto_sync: false,
     hide_pkg: new Set(),
@@ -1130,7 +1130,7 @@
         filter_sandbox: true,
         hide_cross_user: false,
         require_seccomp: true,
-        hide_cgroup: true
+        hide_cgroup: false
       },
       counts: { hide: 2, allow: 5, scope: 0, exempt: 0 }
     };
