@@ -40,8 +40,10 @@
 #include <linux/cred.h>
 #include <linux/dcache.h>
 #include <linux/delay.h>
+#include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/init.h>
 #include <linux/ioprio.h>
 #include <linux/kernel.h>
@@ -49,6 +51,8 @@
 #include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/path.h>
 #include <linux/ptrace.h>
 #include <linux/rcupdate.h>
 #include <linux/resource.h>

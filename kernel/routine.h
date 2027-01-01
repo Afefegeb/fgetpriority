@@ -371,6 +371,11 @@ static inline u32 fgp_pkg_lookup_name(const char *name, size_t len)
 
 /* Cgroup VFS hiding runtime state & hit counter */
 static bool fgp_cgroup_vfs_active = false;
+#if defined(__KERNEL__) && defined(MODULE)
+static void fgp_schedule_cgroup_sync(void);
+#else
+static inline void fgp_schedule_cgroup_sync(void) {}
+#endif
 #ifdef __KERNEL__
 static atomic64_t fgp_cgroup_hide_hits = ATOMIC64_INIT(0);
 
@@ -1219,24 +1224,41 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		break;
 	}
 
-	case FGP_OP_TX_COMMIT:
+	case FGP_OP_TX_COMMIT: {
+		bool old_cg = (act->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP)) ==
+			      (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
+		bool new_cg = (shd->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP)) ==
+			      (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
+
 		fgp_rebuild_caller_eff(shd);
 		smp_store_release(&fgp_active_idx, shd_idx);
 		fgp_retire_old_active(act);
+		if (old_cg != new_cg || new_cg != READ_ONCE(fgp_cgroup_vfs_active))
+			fgp_schedule_cgroup_sync();
 		ok = true;
 		break;
+	}
 
-	case FGP_OP_RESET_COMMIT:
+	case FGP_OP_RESET_COMMIT: {
+		bool old_cg, new_cg;
+
 		if (!READ_ONCE(shd->rcu_safe)) {
 			res = FGP_TX_PENDING;
 			ok = true;
 			break;
 		}
+		old_cg = (act->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP)) ==
+			 (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
 		fgp_reset_state_metadata(shd, 0U, 0U);
+		new_cg = (shd->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP)) ==
+			 (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
 		smp_store_release(&fgp_active_idx, shd_idx);
 		fgp_retire_old_active(act);
+		if (old_cg != new_cg || new_cg != READ_ONCE(fgp_cgroup_vfs_active))
+			fgp_schedule_cgroup_sync();
 		ok = true;
 		break;
+	}
 
 	case FGP_OP_SET_MODE:
 		if (slot <= shd->num_slots && arg <= FGP_MODE_ALL) {

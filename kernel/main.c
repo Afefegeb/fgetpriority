@@ -35,7 +35,7 @@ MODULE_PARM_DESC(force_kprobe, "Skip KShunt raw branch patching and use kprobe b
 
 static bool enable_cgroup = true;
 module_param(enable_cgroup, bool, 0444);
-MODULE_PARM_DESC(enable_cgroup, "Register KShunt shared VFS cgroup uid_<n> hooks (default: true; set 0 to disable)");
+MODULE_PARM_DESC(enable_cgroup, "Allow KShunt shared VFS cgroup uid_<n> hooks (default: true; follows hide_cgroup flag dynamically; set 0 to force-disable)");
 
 static __nocfi unsigned long __fgp_kallsyms_lookup(const char *name)
 {
@@ -180,10 +180,9 @@ static int __init fgetpriority_init(void)
 	return ret;
 
 hooks_ready:
-	/* Attach cgroup uid_<n> VFS hiding via KShunt shared chain only when enabled (zero VFS patch by default) */
+	/* Sync cgroup uid_<n> VFS hooks with active flags via KShunt shared chain */
 #ifdef MODULE
-	if (enable_cgroup && fgp_cgroup_hide_init() != 0)
-		pr_info("init: cgroup VFS hide inactive (KShunt VFS chain unavailable)\n");
+	fgp_cgroup_hide_init();
 #endif
 
 #ifdef MODULE
@@ -214,6 +213,7 @@ static void __exit fgetpriority_exit(void)
 
 	/* 4. Wait for any in-flight fgp_handle_ctl() / readers before cancelling workqueues */
 	synchronize_rcu();
+	fgp_cgroup_sync_cancel();
 	fgp_ksh_pkg_sync_cancel();
 
 	/* 5. Release KShunt ISO service & module reference */
