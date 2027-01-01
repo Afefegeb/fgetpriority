@@ -200,6 +200,14 @@ static __nocfi void fgp_synchronize_rcu_tasks(void)
 	}
 }
 
+static uintptr_t fgp_find_vma_fn = 0x0;
+static __nocfi struct vm_area_struct *fgp_find_vma(struct mm_struct *mm, unsigned long addr)
+{
+	if (!fgp_find_vma_fn)
+		return NULL;
+	return ((struct vm_area_struct *(*)(struct mm_struct *, unsigned long))fgp_find_vma_fn)(mm, addr);
+}
+
 static int bootstrap_module(void)
 {
 	/**
@@ -236,6 +244,7 @@ resolve:
 	aarch64_insn_gen_branch_imm_fn = (uintptr_t)kallsyms_lookup_name("aarch64_insn_gen_branch_imm");
 	aarch64_insn_patch_text_fn = (uintptr_t)kallsyms_lookup_name("aarch64_insn_patch_text");
 	synchronize_rcu_tasks_fn = (uintptr_t)kallsyms_lookup_name("synchronize_rcu_tasks");
+	fgp_find_vma_fn = (uintptr_t)kallsyms_lookup_name("find_vma");
 
 	smp_mb();
 
@@ -252,6 +261,8 @@ MODULE_PARM_DESC(force_veneer, "Skip direct BL patching and force Tier-2 core .t
 
 static struct kobject *mod_kobj_parent_backup = nullptr;
 
+#else /* !MODULE */
+#define fgp_find_vma find_vma
 #endif // MODULE
 
 // override kprobe reg and unreg
@@ -308,6 +319,7 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 #include "arch.h"
 #include "arm64_branch_patch.h"
 #include "routine.h"
+#include "iso_kernel.h"
 #include "routine_kp.c"
 #include "routine_raw.c"
 
@@ -339,6 +351,7 @@ static int __init fgetpriority_init(void)
 		goto done;
 
 	pr_info("init: kp fallback failed! ret: %d\n", ret);
+	fgp_iso_vma_scan_cancel();
 	fgp_state_cleanup();
 	return ret;
 
@@ -364,6 +377,25 @@ static void __exit fgetpriority_exit(void)
 	if (r)
 		pr_info("%s: ret: %d \n", __func__, r);
 	else {
+		unsigned int wait_ms = 0;
+		long inflight;
+
+		/*
+		 * 4-stage safe unload (covers both non-sleeping find_user and
+		 * sleepable security_socket_sendmsg / copy_from_iter hooks):
+		 *  1. Callsites restored above (no new entrants).
+		 *  2. First synchronize_rcu_tasks() drains veneers & prologues.
+		 *  3. Wait for per-CPU inflight sum == 0.
+		 *  4. Second synchronize_rcu_tasks() drains epilogues before unpatching.
+		 */
+		fgp_synchronize_rcu_tasks();
+		while ((inflight = fgp_inflight_sum()) != 0) {
+			if (wait_ms == 1000U)
+				pr_info("%s: waiting for %ld in-flight hook(s) before unload\n",
+					__func__, inflight);
+			msleep(10);
+			wait_ms += 10U;
+		}
 		fgp_synchronize_rcu_tasks();
 		fgp_unpatch_veneer();
 		fgp_unpatch_orig_trampoline();
@@ -371,6 +403,7 @@ static void __exit fgetpriority_exit(void)
 
 	getpriority_kp_exit();
 	synchronize_rcu();
+	fgp_iso_vma_scan_cancel();
 	rcu_barrier();
 	fgp_state_cleanup();
 	pr_info("exit: ignore rmmod dmesg splat. #notabug\n");

@@ -80,7 +80,10 @@ typedef unsigned long size_t;
 #define FGP_TX_PENDING           1U
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
 #define FGP_SS_TGID_ARG          0xFFFEU
+#define FGP_PKG_MAP_BEGIN_ARG    0xFFFDU
+#define FGP_PKG_MAP_COMMIT_ARG   0xFFFCU
 #define FGP_ISO_HOST_ARG_BASE    0x8000U
+#define FGP_PKG_MAP_ARG_BASE     0xC000U
 
 #define FGP_STAT_PACKED          0x0000U
 #define FGP_STAT_ISO_COUNT       0x0001U
@@ -150,13 +153,13 @@ static inline long sys_call4(long nr, long a0, long a1, long a2, long a3)
 	return x0;
 }
 
-static uint64_t raw_ctl_call(uint32_t cmd, uint32_t slot)
+static uint64_t raw_ctl_call(uint32_t cmd, uint64_t x3_val)
 {
 	register long x8 __asm__("x8") = SYS_getpriority;
 	register long x0 __asm__("x0") = PRIO_USER;
 	register long x1 __asm__("x1") = (long)(uint64_t)cmd;
 	register uint64_t x2 __asm__("x2") = FGP_CTL_IN_MAGIC;
-	register uint64_t x3 __asm__("x3") = (uint64_t)slot;
+	register uint64_t x3 __asm__("x3") = x3_val;
 
 	__asm__ volatile("svc #0"
 			 : "+r"(x0), "+r"(x2)
@@ -232,7 +235,7 @@ void *memcpy(void *dst, const void *src, size_t n)
 
 #else /* FGPCTL_HOST_TEST */
 
-extern uint64_t raw_ctl_call(uint32_t cmd, uint32_t slot);
+extern uint64_t raw_ctl_call(uint32_t cmd, uint64_t x3_val);
 extern long raw_getpriority(int which, uint32_t who);
 extern long raw_ioprio_get(int which, uint32_t who);
 extern long raw_open_ro(const char *path);
@@ -331,9 +334,9 @@ static uint32_t make_ctl_cmd(uint32_t op, uint32_t arg)
 	return FGP_CTL_MAGIC | ((op & 0xFU) << 16) | (arg & 0xFFFFU);
 }
 
-static int send_ctl_val(uint32_t op, uint32_t arg, uint32_t slot, uint32_t *val_out)
+static int send_ctl_val(uint32_t op, uint32_t arg, uint64_t x3, uint32_t *val_out)
 {
-	uint64_t reply = raw_ctl_call(make_ctl_cmd(op, arg), slot);
+	uint64_t reply = raw_ctl_call(make_ctl_cmd(op, arg), x3);
 	if ((reply & FGP_CTL_RES_MASK) != FGP_CTL_ACK_MAGIC)
 		return 0;
 	if (val_out)
@@ -341,12 +344,12 @@ static int send_ctl_val(uint32_t op, uint32_t arg, uint32_t slot, uint32_t *val_
 	return 1;
 }
 
-static int send_ctl(uint32_t op, uint32_t arg, uint32_t slot)
+static int send_ctl(uint32_t op, uint32_t arg, uint64_t x3)
 {
-	return send_ctl_val(op, arg, slot, NULL);
+	return send_ctl_val(op, arg, x3, NULL);
 }
 
-static int send_ctl_retry_pending(uint32_t op, uint32_t arg, uint32_t x3)
+static int send_ctl_retry_pending(uint32_t op, uint32_t arg, uint64_t x3)
 {
 	for (uint32_t tries = 0; tries < 165U; tries++) {
 		uint32_t res = 0;
@@ -846,6 +849,102 @@ static int parse_iso_uid(uint32_t raw, uint32_t *user_out, uint32_t *app_out)
 	return 0;
 }
 
+static uint64_t ctl_fnv1a_64(const char *s, size_t len)
+{
+	uint64_t h = 14695981039346656037ULL;
+	for (size_t i = 0; i < len; i++) {
+		h ^= (uint8_t)s[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static int sync_pkgs_line(char *line)
+{
+	char *p = line;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p == '\0' || *p == '#')
+		return 0;
+
+	char *pkg = p;
+	while (*p && *p != ' ' && *p != '\t' && *p != '\r')
+		p++;
+	size_t pkg_len = (size_t)(p - pkg);
+	if (pkg_len < 3U || pkg_len > 192U)
+		return 0;
+
+	while (*p == ' ' || *p == '\t')
+		p++;
+	char *uid_s = p;
+	while (*p && *p != ' ' && *p != '\t' && *p != '\r')
+		p++;
+	*p = '\0';
+
+	uint32_t raw_uid = 0, appid = 0;
+	if (parse_u32(uid_s, &raw_uid) != 0 || normalize_appid(raw_uid, &appid) != 0)
+		return 0;
+
+	uint64_t h = ctl_fnv1a_64(pkg, pkg_len);
+	uint32_t arg = FGP_PKG_MAP_ARG_BASE + (appid - MIN_APP_PROCESS_UID);
+	return send_ctl(FGP_OP_SET_CALLER_MODE, arg, h) ? 0 : 1;
+}
+
+static int cmd_iso_sync_pkgs(const char *path)
+{
+	long fd = raw_open_ro(path);
+	if (fd < 0)
+		return 1;
+
+	if (!send_ctl_retry_pending(FGP_OP_SET_CALLER_MODE, FGP_PKG_MAP_BEGIN_ARG, 0ULL)) {
+		raw_close((int)fd);
+		return 1;
+	}
+
+	char rbuf[4096];
+	char lbuf[512];
+	size_t llen = 0;
+	int rc = 0;
+
+	for (;;) {
+		long n = raw_read((int)fd, rbuf, sizeof(rbuf));
+		if (n < 0) {
+			rc = 1;
+			break;
+		}
+		if (n == 0) {
+			if (llen > 0) {
+				lbuf[llen] = '\0';
+				if (sync_pkgs_line(lbuf) != 0)
+					rc = 1;
+			}
+			break;
+		}
+		for (long i = 0; i < n; i++) {
+			char c = rbuf[i];
+			if (c == '\n') {
+				lbuf[llen] = '\0';
+				if (sync_pkgs_line(lbuf) != 0) {
+					rc = 1;
+					break;
+				}
+				llen = 0;
+			} else if (llen + 1 < sizeof(lbuf)) {
+				lbuf[llen++] = c;
+			}
+		}
+		if (rc != 0)
+			break;
+	}
+
+	raw_close((int)fd);
+	if (rc == 0) {
+		if (!send_ctl(FGP_OP_SET_CALLER_MODE, FGP_PKG_MAP_COMMIT_ARG, 0ULL))
+			return 1;
+	}
+	return rc;
+}
+
 static int cmd_iso(int argc, char **argv)
 {
 	if (argc < 4)
@@ -856,6 +955,8 @@ static int cmd_iso(int argc, char **argv)
 			return 2;
 		return send_ctl(FGP_OP_SET_CALLER_MODE, FGP_SS_TGID_ARG, pid) ? 0 : 1;
 	}
+	if (c_strcmp(argv[2], "sync-pkgs") == 0)
+		return cmd_iso_sync_pkgs(argv[3]);
 	uint32_t raw_iso = 0, iso_user = 0, iso_app = 0;
 	if (parse_u32(argv[3], &raw_iso) != 0 || parse_iso_uid(raw_iso, &iso_user, &iso_app) != 0)
 		return 2;

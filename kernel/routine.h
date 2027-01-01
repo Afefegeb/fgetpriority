@@ -129,12 +129,21 @@
 #define FGP_TX_PENDING           1U /* Returned in ACK res when async resize is in progress */
 #define FGP_BIND_CLEAR_ALL       0xFFFFU
 #define FGP_SS_TGID_ARG          0xFFFEU
+#define FGP_PKG_MAP_BEGIN_ARG    0xFFFDU
+#define FGP_PKG_MAP_COMMIT_ARG   0xFFFCU
 /*
  * Isolated host attribution via FGP_OP_SET_CALLER_MODE (outside TX):
  *   arg = FGP_ISO_HOST_ARG_BASE + (iso_appid - 90000)  [0x8000..0xA70F]
  *   x3  = ((u64)iso_user_id << 16) | host_appid (10000..19999 or 0 to clear)
+ *
+ * Package-name FNV-1a-64 -> host appId map for pure-kernel isolated attribution:
+ *   arg = FGP_PKG_MAP_BEGIN_ARG                        [0xFFFD] reset staging table
+ *   arg = FGP_PKG_MAP_ARG_BASE + (appid - 10000)       [0xC000..0xE70F], x3 = fnv1a_64(pkg)
+ *   arg = FGP_PKG_MAP_COMMIT_ARG                       [0xFFFC] sort & RCU-publish table
  */
 #define FGP_ISO_HOST_ARG_BASE    0x8000U
+#define FGP_PKG_MAP_ARG_BASE     0xC000U
+#define FGP_PKG_MAP_MAX          2048U
 #define FGP_ISO_NON0_MAX         128U
 
 /* FGP_OP_GET_STATUS queries (pure read-only on active state + explicit x3 slot) */
@@ -249,6 +258,119 @@ static u64 fgp_iso_non0[FGP_ISO_NON0_MAX];
 static u32 fgp_iso_non0_next = 0U;
 static u32 fgp_iso_mapped_cnt = 0U;
 
+/*
+ * Double-buffered RCU-published package-name FNV-1a-64 -> appId map for
+ * pure-kernel isolatedProcess attribution (Zygote socket sniffer + VMA catch-up).
+ * Allocated via kvzalloc() in fgp_state_init() to keep .ko static size tiny.
+ */
+struct fgp_pkg_entry {
+	u64 hash;
+	u16 appid;
+	u16 pad[3];
+};
+
+struct fgp_pkg_table {
+	u32 count;
+	bool rcu_safe;
+	struct rcu_head rcu_head;
+	struct fgp_pkg_entry entries[FGP_PKG_MAP_MAX];
+};
+
+static struct fgp_pkg_table *fgp_pkg_tables = NULL;
+static u32 fgp_pkg_active_idx = 0U;
+
+static void fgp_pkg_rcu_mark_safe(struct rcu_head *head)
+{
+	struct fgp_pkg_table *tbl = container_of(head, struct fgp_pkg_table, rcu_head);
+
+	WRITE_ONCE(tbl->rcu_safe, true);
+}
+
+static inline void fgp_retire_old_pkg_table(struct fgp_pkg_table *old_tbl)
+{
+	if (READ_ONCE(old_tbl->rcu_safe)) {
+		WRITE_ONCE(old_tbl->rcu_safe, false);
+		call_rcu(&old_tbl->rcu_head, fgp_pkg_rcu_mark_safe);
+	}
+}
+
+static __always_inline u64 fgp_fnv1a_64(const char *s, size_t len)
+{
+	u64 h = 14695981039346656037ULL;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		h ^= (u8)s[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static inline void fgp_pkg_sort_table(struct fgp_pkg_table *tbl)
+{
+	/* In-place non-recursive shellsort (Knuth gaps) — safe in atomic context & host tests */
+	u32 n = tbl->count;
+	u32 gap = 1U;
+
+	while (gap < n / 3U)
+		gap = gap * 3U + 1U;
+	while (gap >= 1U) {
+		u32 i;
+		for (i = gap; i < n; i++) {
+			struct fgp_pkg_entry key = tbl->entries[i];
+			u32 j = i;
+			while (j >= gap && tbl->entries[j - gap].hash > key.hash) {
+				tbl->entries[j] = tbl->entries[j - gap];
+				j -= gap;
+			}
+			tbl->entries[j] = key;
+		}
+		gap /= 3U;
+	}
+}
+
+static inline u32 fgp_pkg_lookup_hash(u64 hash)
+{
+	u32 found = 0U;
+
+	if (!fgp_pkg_tables || hash == 0ULL)
+		return 0U;
+
+	rcu_read_lock();
+	const struct fgp_pkg_table *tbl = &fgp_pkg_tables[smp_load_acquire(&fgp_pkg_active_idx) & 1U];
+	u32 lo = 0U;
+	u32 hi = READ_ONCE(tbl->count);
+
+	while (lo < hi) {
+		u32 mid = lo + ((hi - lo) >> 1);
+		u64 mh = tbl->entries[mid].hash;
+		if (mh < hash)
+			lo = mid + 1U;
+		else if (mh > hash)
+			hi = mid;
+		else {
+			found = (u32)tbl->entries[mid].appid;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return found;
+}
+
+static inline u32 fgp_pkg_lookup_name(const char *name, size_t len)
+{
+	if (!name || len == 0U || len > 192U)
+		return 0U;
+	return fgp_pkg_lookup_hash(fgp_fnv1a_64(name, len));
+}
+
+/* Forward hook for scheduling sleepable VMA catch-up scan on ss_tgid / pkg_map updates */
+#ifdef __KERNEL__
+static inline void fgp_schedule_iso_vma_scan(void);
+#else
+static inline void fgp_schedule_iso_vma_scan(void) {}
+#endif
+
 /* Async shadow buffer resize state (runs in sleepable workqueue context) */
 static bool fgp_alloc_busy = false;
 static u32 fgp_alloc_buf_idx = 0U;
@@ -355,6 +477,10 @@ static inline void fgp_state_cleanup(void)
 		kvfree(fgp_seen_slots);
 		fgp_seen_slots = NULL;
 	}
+	if (fgp_pkg_tables) {
+		kvfree(fgp_pkg_tables);
+		fgp_pkg_tables = NULL;
+	}
 }
 
 static inline int fgp_state_init(void)
@@ -364,7 +490,8 @@ static inline int fgp_state_init(void)
 	fgp_states = kvzalloc(2U * sizeof(struct fgp_state), GFP_KERNEL);
 	fgp_iso_host = kvzalloc(ISO_APPID_COUNT * sizeof(u16), GFP_KERNEL);
 	fgp_seen_slots = kvzalloc(BITS_TO_LONGS(FGP_MAX_PROFILES + 1U) * sizeof(unsigned long), GFP_KERNEL);
-	if (!fgp_states || !fgp_iso_host || !fgp_seen_slots) {
+	fgp_pkg_tables = kvzalloc(2U * sizeof(struct fgp_pkg_table), GFP_KERNEL);
+	if (!fgp_states || !fgp_iso_host || !fgp_seen_slots || !fgp_pkg_tables) {
 		fgp_state_cleanup();
 		return -ENOMEM;
 	}
@@ -375,8 +502,11 @@ static inline int fgp_state_init(void)
 		fgp_states[i].words = fgp_zero_word;
 		fgp_states[i].slot_mode = fgp_zero_mode;
 		fgp_states[i].rcu_safe = true;
+		fgp_pkg_tables[i].count = 0U;
+		fgp_pkg_tables[i].rcu_safe = true;
 	}
 	fgp_active_idx = 0U;
+	fgp_pkg_active_idx = 0U;
 	fgp_ss_tgid = 0U;
 	fgp_iso_non0_next = 0U;
 	fgp_iso_mapped_cnt = 0U;
@@ -677,10 +807,61 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	u32 res = 0U;
 	bool ok = false;
 
-	/* Lock-free root-only registration of authorized system_server tgid */
+	/* Lock-free root-only registration of authorized system_server tgid (+ async VMA catch-up) */
 	if (op == FGP_OP_SET_CALLER_MODE && arg == FGP_SS_TGID_ARG) {
-		WRITE_ONCE(fgp_ss_tgid, (u32)x3);
+		u32 new_tgid = (u32)x3;
+		WRITE_ONCE(fgp_ss_tgid, new_tgid);
+		if (new_tgid > 0U)
+			fgp_schedule_iso_vma_scan();
 		uregs->regs[2] = FGP_CTL_ACK_MAGIC;
+		return INVALID_UID;
+	}
+
+	/* Root-only package FNV-1a-64 -> appId table staging & RCU publish */
+	if (op == FGP_OP_SET_CALLER_MODE &&
+	    (arg == FGP_PKG_MAP_BEGIN_ARG || arg == FGP_PKG_MAP_COMMIT_ARG ||
+	     (arg >= FGP_PKG_MAP_ARG_BASE && arg < FGP_PKG_MAP_ARG_BASE + APPID_COUNT))) {
+		spin_lock(&fgp_ctl_lock);
+		if (fgp_pkg_tables) {
+			u32 pact = fgp_pkg_active_idx & 1U;
+			u32 pshd = pact ^ 1U;
+			struct fgp_pkg_table *shd_tbl = &fgp_pkg_tables[pshd];
+			struct fgp_pkg_table *act_tbl = &fgp_pkg_tables[pact];
+
+			if (arg == FGP_PKG_MAP_BEGIN_ARG) {
+				if (!READ_ONCE(shd_tbl->rcu_safe)) {
+					res = FGP_TX_PENDING;
+					ok = true;
+				} else {
+					shd_tbl->count = 0U;
+					ok = true;
+				}
+			} else if (arg == FGP_PKG_MAP_COMMIT_ARG) {
+				if (READ_ONCE(shd_tbl->rcu_safe)) {
+					fgp_pkg_sort_table(shd_tbl);
+					smp_store_release(&fgp_pkg_active_idx, pshd);
+					fgp_retire_old_pkg_table(act_tbl);
+					res = shd_tbl->count;
+					ok = true;
+				}
+			} else {
+				u32 appid = MIN_APP_PROCESS_UID + (arg - FGP_PKG_MAP_ARG_BASE);
+				if (READ_ONCE(shd_tbl->rcu_safe) && x3 != 0ULL &&
+				    shd_tbl->count < FGP_PKG_MAP_MAX) {
+					shd_tbl->entries[shd_tbl->count].hash = x3;
+					shd_tbl->entries[shd_tbl->count].appid = (u16)appid;
+					shd_tbl->count++;
+					ok = true;
+				} else if (READ_ONCE(shd_tbl->rcu_safe) && shd_tbl->count >= FGP_PKG_MAP_MAX) {
+					/* Gracefully ignore overflow beyond FGP_PKG_MAP_MAX without aborting sync */
+					ok = true;
+				}
+			}
+		}
+		spin_unlock(&fgp_ctl_lock);
+		if (ok && arg == FGP_PKG_MAP_COMMIT_ARG && READ_ONCE(fgp_ss_tgid) > 0U)
+			fgp_schedule_iso_vma_scan();
+		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
 		return INVALID_UID;
 	}
 

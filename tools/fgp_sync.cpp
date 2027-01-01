@@ -51,6 +51,7 @@
 namespace {
 
 static constexpr const char *kSyncSh      = "/data/adb/modules/fgetpriority/scripts/sync.sh";
+static constexpr const char *kFgpctlBin   = "/data/adb/modules/fgetpriority/bin/fgpctl";
 static constexpr const char *kConfDir     = "/data/adb/fgetpriority";
 static constexpr const char *kConfFile    = "/data/adb/fgetpriority/config.conf";
 static constexpr const char *kRuntimeFile = "/data/adb/fgetpriority/runtime.conf";
@@ -1367,6 +1368,69 @@ static bool read_conf_auto_sync_flag(bool &out_enabled) {
     return true;
 }
 
+static pid_t g_last_ss_pid = 0;
+
+static pid_t find_system_server_pid() {
+    DIR *dir = opendir("/proc");
+    if (!dir) return 0;
+    pid_t found = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != nullptr) {
+        if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+        bool all_digits = true;
+        size_t dlen = 0;
+        for (const char *p = de->d_name; *p; p++, dlen++) {
+            if (*p < '0' || *p > '9' || dlen >= 10) { all_digits = false; break; }
+        }
+        if (!all_digits) continue;
+        char cpath[64];
+        std::snprintf(cpath, sizeof(cpath), "/proc/%.10s/cmdline", de->d_name);
+        int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char cbuf[32];
+        ssize_t n = read(fd, cbuf, sizeof(cbuf) - 1);
+        close(fd);
+        if (n >= 13 && std::memcmp(cbuf, "system_server", 13) == 0 &&
+            (n == 13 || cbuf[13] == '\0')) {
+            struct stat st;
+            char pdir[64];
+            std::snprintf(pdir, sizeof(pdir), "/proc/%.10s", de->d_name);
+            if (stat(pdir, &st) == 0 && st.st_uid == 1000U) {
+                found = static_cast<pid_t>(std::atoi(de->d_name));
+                break;
+            }
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+static void refresh_ss_pid_if_changed() {
+    pid_t pid = find_system_server_pid();
+    if (pid <= 0 || pid == g_last_ss_pid) return;
+    if (access(kFgpctlBin, X_OK) != 0) return;
+    pid_t child = fork();
+    if (child == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            close(devnull);
+        }
+        char pbuf[24];
+        std::snprintf(pbuf, sizeof(pbuf), "%ld", static_cast<long>(pid));
+        execl(kFgpctlBin, "fgpctl", "iso", "ss-pid", pbuf, static_cast<char *>(nullptr));
+        _exit(127);
+    }
+    if (child > 0) {
+        int st = 0;
+        while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            g_last_ss_pid = pid;
+        }
+    }
+}
+
 static int do_sync_once(const std::string &trigger, bool early, bool force) {
     mkdir(kConfDir, 0700);
     chmod(kConfDir, 0700);
@@ -1447,6 +1511,7 @@ static int do_sync_once(const std::string &trigger, bool early, bool force) {
     bool has_runtime = (access(kRuntimeFile, R_OK) == 0);
     if (!force && has_runtime && read_file_all(kHashFile, prev_hash) && prev_hash == hash_str &&
         existing_conf == new_conf) {
+        refresh_ss_pid_if_changed();
         return 0;
     }
 
@@ -1591,6 +1656,7 @@ static int cmd_watch() {
     };
 
     refresh_hma_watch();
+    refresh_ss_pid_if_changed();
     /* Catch up any changes that occurred while offline / during boot */
     (void)do_sync_once("startup", false, false);
 

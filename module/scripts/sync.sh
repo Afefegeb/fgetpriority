@@ -430,6 +430,7 @@ compile_and_apply() {
 	if [ -x "$FGPCTL" ]; then
 		"$FGPCTL" apply "$RUNTIME_FILE"
 		_rc=$?
+		"$FGPCTL" iso sync-pkgs "$_apps_tmp" >/dev/null 2>&1 || true
 		_ss_pid="$(pidof system_server 2>/dev/null | awk '{print $1}')"
 		case "$_ss_pid" in
 			""|*[!0-9]*) ;;
