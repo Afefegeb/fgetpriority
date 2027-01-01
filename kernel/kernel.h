@@ -43,6 +43,7 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/ioprio.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
 #include <linux/mm.h>

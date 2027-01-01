@@ -151,6 +151,7 @@
 #define FGP_STAT_ISO_COUNT       0x0001U /* Count of mapped isolated entries */
 #define FGP_STAT_ISO_QUERY       0x0002U /* Query host_appid for x3=full iso_uid */
 #define FGP_STAT_PROFILE_COUNT   0x0003U /* Exact count of active bound profiles (0..10000) */
+#define FGP_STAT_PKG_COUNT       0x0004U /* Count of entries in active kernel pkg_map */
 #define FGP_STAT_HIDE_BASE       0x4000U /* + (appId - 10000) */
 #define FGP_STAT_ALLOW_BASE      0x8000U /* + (appId - 10000) */
 #define FGP_STAT_SCOPE_BASE      0xC000U /* + (appId - 10000) */
@@ -932,6 +933,11 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			ok = true;
 		} else if (arg == FGP_STAT_PROFILE_COUNT) {
 			res = act->active_profiles;
+			ok = true;
+		} else if (arg == FGP_STAT_PKG_COUNT) {
+			res = fgp_pkg_tables
+				? READ_ONCE(fgp_pkg_tables[smp_load_acquire(&fgp_pkg_active_idx) & 1U].count)
+				: 0U;
 			ok = true;
 		} else if (arg >= FGP_STAT_HIDE_BASE && arg < FGP_STAT_HIDE_BASE + APPID_COUNT) {
 			if (slot <= act->num_slots) {

@@ -208,6 +208,14 @@ static __nocfi struct vm_area_struct *fgp_find_vma(struct mm_struct *mm, unsigne
 	return ((struct vm_area_struct *(*)(struct mm_struct *, unsigned long))fgp_find_vma_fn)(mm, addr);
 }
 
+static uintptr_t fgp_get_cmdline_fn = 0x0;
+static __nocfi int fgp_get_cmdline(struct task_struct *task, char *buffer, int buflen)
+{
+	if (!fgp_get_cmdline_fn)
+		return 0;
+	return ((int (*)(struct task_struct *, char *, int))fgp_get_cmdline_fn)(task, buffer, buflen);
+}
+
 static int bootstrap_module(void)
 {
 	/**
@@ -245,6 +253,7 @@ resolve:
 	aarch64_insn_patch_text_fn = (uintptr_t)kallsyms_lookup_name("aarch64_insn_patch_text");
 	synchronize_rcu_tasks_fn = (uintptr_t)kallsyms_lookup_name("synchronize_rcu_tasks");
 	fgp_find_vma_fn = (uintptr_t)kallsyms_lookup_name("find_vma");
+	fgp_get_cmdline_fn = (uintptr_t)kallsyms_lookup_name("get_cmdline");
 
 	smp_mb();
 
@@ -263,6 +272,7 @@ static struct kobject *mod_kobj_parent_backup = nullptr;
 
 #else /* !MODULE */
 #define fgp_find_vma find_vma
+#define fgp_get_cmdline get_cmdline
 #endif // MODULE
 
 // override kprobe reg and unreg

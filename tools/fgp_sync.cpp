@@ -65,6 +65,7 @@ static constexpr const char *kPkgList     = "/data/system/packages.list";
 static constexpr const char *kHmaPkgName  = "org.frknkrc44.hma_oss";
 static constexpr int kMaxKernelProfiles   = 10000;
 static constexpr int kDebounceMs          = 2000;
+static constexpr int kHealthPollMs        = 15000;
 
 /* ===================== Minimal RFC 8259 JSON Parser ===================== */
 
@@ -1370,6 +1371,25 @@ static bool read_conf_auto_sync_flag(bool &out_enabled) {
 
 static pid_t g_last_ss_pid = 0;
 
+static bool is_pid_system_server(pid_t pid) {
+    if (pid <= 0) return false;
+    char cpath[64];
+    std::snprintf(cpath, sizeof(cpath), "/proc/%ld/cmdline", static_cast<long>(pid));
+    int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char cbuf[32];
+    ssize_t n = read(fd, cbuf, sizeof(cbuf) - 1);
+    close(fd);
+    if (n < 13 || std::memcmp(cbuf, "system_server", 13) != 0 ||
+        (n > 13 && cbuf[13] != '\0')) {
+        return false;
+    }
+    struct stat st;
+    char pdir[64];
+    std::snprintf(pdir, sizeof(pdir), "/proc/%ld", static_cast<long>(pid));
+    return stat(pdir, &st) == 0 && st.st_uid == 1000U;
+}
+
 static pid_t find_system_server_pid() {
     DIR *dir = opendir("/proc");
     if (!dir) return 0;
@@ -1383,32 +1403,45 @@ static pid_t find_system_server_pid() {
             if (*p < '0' || *p > '9' || dlen >= 10) { all_digits = false; break; }
         }
         if (!all_digits) continue;
-        char cpath[64];
-        std::snprintf(cpath, sizeof(cpath), "/proc/%.10s/cmdline", de->d_name);
-        int fd = open(cpath, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        char cbuf[32];
-        ssize_t n = read(fd, cbuf, sizeof(cbuf) - 1);
-        close(fd);
-        if (n >= 13 && std::memcmp(cbuf, "system_server", 13) == 0 &&
-            (n == 13 || cbuf[13] == '\0')) {
-            struct stat st;
-            char pdir[64];
-            std::snprintf(pdir, sizeof(pdir), "/proc/%.10s", de->d_name);
-            if (stat(pdir, &st) == 0 && st.st_uid == 1000U) {
-                found = static_cast<pid_t>(std::atoi(de->d_name));
-                break;
-            }
+        pid_t cand = static_cast<pid_t>(std::atoi(de->d_name));
+        if (is_pid_system_server(cand)) {
+            found = cand;
+            break;
         }
     }
     closedir(dir);
     return found;
 }
 
-static void refresh_ss_pid_if_changed() {
-    pid_t pid = find_system_server_pid();
-    if (pid <= 0 || pid == g_last_ss_pid) return;
-    if (access(kFgpctlBin, X_OK) != 0) return;
+static bool query_kernel_pkg_count(uint32_t &out) {
+#if defined(__aarch64__)
+    constexpr long kSysGetpriority = 141;
+    constexpr long kPrioUser = 2;
+    constexpr uint32_t kCmdPkgCount = 0xF6900000U | (0x1U << 16) | 0x0004U;
+    constexpr uint64_t kInMagic = 0x000000005A5A0000ULL;
+    constexpr uint64_t kAckMagic = 0xA5A5000000000000ULL;
+    constexpr uint64_t kResMask = 0xFFFFFFFF00000000ULL;
+
+    register long x8 __asm__("x8") = kSysGetpriority;
+    register long x0 __asm__("x0") = kPrioUser;
+    register long x1 __asm__("x1") = static_cast<long>(static_cast<uint64_t>(kCmdPkgCount));
+    register uint64_t x2 __asm__("x2") = kInMagic;
+    register uint64_t x3 __asm__("x3") = 0ULL;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0), "+r"(x2)
+                     : "r"(x8), "r"(x1), "r"(x3)
+                     : "memory");
+    if ((x2 & kResMask) != kAckMagic) return false;
+    out = static_cast<uint32_t>(x2 & 0xFFFFFFFFULL);
+    return true;
+#else
+    out = 1U;
+    return false;
+#endif
+}
+
+static bool run_fgpctl_iso(const char *subcmd, const char *arg) {
+    if (access(kFgpctlBin, X_OK) != 0) return false;
     pid_t child = fork();
     if (child == 0) {
         int devnull = open("/dev/null", O_WRONLY);
@@ -1417,15 +1450,37 @@ static void refresh_ss_pid_if_changed() {
             dup2(devnull, 2);
             close(devnull);
         }
-        char pbuf[24];
-        std::snprintf(pbuf, sizeof(pbuf), "%ld", static_cast<long>(pid));
-        execl(kFgpctlBin, "fgpctl", "iso", "ss-pid", pbuf, static_cast<char *>(nullptr));
+        execl(kFgpctlBin, "fgpctl", "iso", subcmd, arg, static_cast<char *>(nullptr));
         _exit(127);
     }
-    if (child > 0) {
-        int st = 0;
-        while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
-        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+    if (child < 0) return false;
+    int st = 0;
+    while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static void ensure_kernel_iso_ready(bool force_ss_push) {
+    uint32_t pkg_cnt = 1U;
+    bool kernel_online = query_kernel_pkg_count(pkg_cnt);
+    bool need_ss_push = force_ss_push;
+
+    if (kernel_online && pkg_cnt == 0U && access(kPkgList, R_OK) == 0) {
+        if (run_fgpctl_iso("sync-pkgs", kPkgList)) {
+            /* A freshly loaded .ko with empty pkg_map also needs ss_tgid re-registered */
+            need_ss_push = true;
+        }
+    }
+
+    pid_t pid = g_last_ss_pid;
+    if (pid <= 0 || !is_pid_system_server(pid)) {
+        pid = find_system_server_pid();
+    }
+    if (pid <= 0) return;
+
+    if (need_ss_push || pid != g_last_ss_pid) {
+        char pbuf[24];
+        std::snprintf(pbuf, sizeof(pbuf), "%ld", static_cast<long>(pid));
+        if (run_fgpctl_iso("ss-pid", pbuf)) {
             g_last_ss_pid = pid;
         }
     }
@@ -1511,7 +1566,7 @@ static int do_sync_once(const std::string &trigger, bool early, bool force) {
     bool has_runtime = (access(kRuntimeFile, R_OK) == 0);
     if (!force && has_runtime && read_file_all(kHashFile, prev_hash) && prev_hash == hash_str &&
         existing_conf == new_conf) {
-        refresh_ss_pid_if_changed();
+        ensure_kernel_iso_ready(false);
         return 0;
     }
 
@@ -1656,22 +1711,24 @@ static int cmd_watch() {
     };
 
     refresh_hma_watch();
-    refresh_ss_pid_if_changed();
+    ensure_kernel_iso_ready(true);
     /* Catch up any changes that occurred while offline / during boot */
     (void)do_sync_once("startup", false, false);
 
     bool pending_sync = false;
     std::string pending_trigger;
     uint64_t deadline_ms = 0;
+    uint64_t next_health_ms = monotonic_ms() + kHealthPollMs;
 
     alignas(struct inotify_event) char ev_buf[8192];
 
     while (!g_stop) {
-        int timeout_ms = -1;
-        if (pending_sync) {
-            uint64_t now = monotonic_ms();
-            timeout_ms = (now >= deadline_ms) ? 0 : static_cast<int>(deadline_ms - now);
+        uint64_t now = monotonic_ms();
+        uint64_t next_wake = next_health_ms;
+        if (pending_sync && deadline_ms < next_wake) {
+            next_wake = deadline_ms;
         }
+        int timeout_ms = (now >= next_wake) ? 0 : static_cast<int>(next_wake - now);
 
         struct pollfd pfd;
         pfd.fd = inotify_fd;
@@ -1762,6 +1819,11 @@ static int cmd_watch() {
             }
             refresh_hma_watch();
             (void)do_sync_once(trig, false, false);
+        }
+
+        if (!g_stop && monotonic_ms() >= next_health_ms) {
+            next_health_ms = monotonic_ms() + kHealthPollMs;
+            ensure_kernel_iso_ready(false);
         }
     }
 

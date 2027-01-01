@@ -89,6 +89,7 @@ typedef unsigned long size_t;
 #define FGP_STAT_ISO_COUNT       0x0001U
 #define FGP_STAT_ISO_QUERY       0x0002U
 #define FGP_STAT_PROFILE_COUNT   0x0003U
+#define FGP_STAT_PKG_COUNT       0x0004U
 #define FGP_STAT_HIDE_BASE       0x4000U
 #define FGP_STAT_ALLOW_BASE      0x8000U
 #define FGP_STAT_SCOPE_BASE      0xC000U
@@ -773,6 +774,8 @@ static int cmd_status(void)
 
 	uint32_t iso_mapped = 0;
 	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_ISO_COUNT, 0, &iso_mapped);
+	uint32_t pkg_map = 0;
+	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_PKG_COUNT, 0, &pkg_map);
 
 	uint32_t btype = (packed & 0x3U) | (((packed >> 5) & 0x3U) << 2);
 	uint32_t mode = (packed >> 2) & 0x3U;
@@ -805,6 +808,8 @@ static int cmd_status(void)
 	out_i64(active_profiles);
 	out_str(",\"iso_mapped\":");
 	out_i64(iso_mapped);
+	out_str(",\"pkg_map\":");
+	out_i64(pkg_map);
 	out_str(",\"enabled\":");
 	out_str((flags & FGP_FLAG_ENABLED) ? "true" : "false");
 	out_str(",\"filter_isolated\":");
@@ -947,6 +952,16 @@ static int cmd_iso_sync_pkgs(const char *path)
 
 static int cmd_iso(int argc, char **argv)
 {
+	if (argc < 3)
+		return 2;
+	if (c_strcmp(argv[2], "pkg-count") == 0) {
+		uint32_t cnt = 0;
+		if (!send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_PKG_COUNT, 0ULL, &cnt))
+			return 1;
+		out_i64(cnt);
+		out_str("\n");
+		return 0;
+	}
 	if (argc < 4)
 		return 2;
 	if (c_strcmp(argv[2], "ss-pid") == 0) {
