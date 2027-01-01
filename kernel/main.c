@@ -33,9 +33,9 @@ static bool force_kprobe = false;
 module_param(force_kprobe, bool, 0444);
 MODULE_PARM_DESC(force_kprobe, "Skip KShunt raw branch patching and use kprobe backend directly");
 
-static bool enable_cgroup = false;
+static bool enable_cgroup = true;
 module_param(enable_cgroup, bool, 0444);
-MODULE_PARM_DESC(enable_cgroup, "Register KShunt shared VFS cgroup uid_<n> hooks (opt-in until FuseVeil migrates to KShunt)");
+MODULE_PARM_DESC(enable_cgroup, "Register KShunt shared VFS cgroup uid_<n> hooks (default: true; set 0 to disable)");
 
 static __nocfi unsigned long __fgp_kallsyms_lookup(const char *name)
 {

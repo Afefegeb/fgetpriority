@@ -2,7 +2,7 @@
 
 English | [简体中文](README_zh-CN.md)
 
-A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller UID visibility filtering on `getpriority`, `setpriority`, `ioprio_get`, and `ioprio_set`.
+A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller UID visibility filtering on `getpriority`, `setpriority`, `ioprio_get`, `ioprio_set`, and `/sys/fs/cgroup/uid_<n>`, built on top of the shared **[KShunt](https://github.com/Afefegeb/KShunt)** kernel hook hub.
 
 ## Key Features
 
@@ -14,7 +14,7 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
 - **Consistency & Safe Defaults**:
   - **SDK Sandbox Exact Host Attribution (`20000..29999`, enabled by default)**: maps SDK sandbox callers directly to their host app (`host_app = appId - 10000`), inheriting the host's exact profile slot / exemption while always allowing queries to the host itself.
   - **Isolated Process Host Attribution (`90000..99999`, enabled by default, zero-Zygisk on GKI)**: powered by the bundled **[KShunt](https://github.com/Afefegeb/KShunt)** kernel hub—combines a multi-user-safe lock-free host table (`app_zygote` live-parent inheritance + fail-safe pass-through), a passive Zygote `AF_UNIX` socket sniffer (`security_socket_sendmsg` / `sock_sendmsg`, 4-slot stateful `StreamParser`, 4-stage `inflight` safe unload), and a sleepable VMA + `cmdline` catch-up scan—requiring **zero Zygisk** and **no soft reboot** on GKI (legacy `zygisk/` bridge is disabled by default on GKI so it never appears in Zygisk's loaded module list; non-GKI/KPM installs keep it active automatically).
-  - **cgroup UID Directory Hiding (`/sys/fs/cgroup/uid_*`, Preview / Opt-in)**: ready via KShunt's shared 4-hook VFS chain (`iterate_dir`, `filename_lookup`, `do_filp_open`, `path_openat`) with superblock-magic fast path and pure `d_parent` walk—kept silent in kernel by default (`enable_cgroup=1` module param to opt in) until `FuseVeil` also finishes migrating to `KShunt`.
+  - **cgroup UID Directory Hiding (`/sys/fs/cgroup/uid_*`, enabled by default on GKI)**: hides `/sys/fs/cgroup/uid_<n>` directories and subpaths via KShunt's shared 4-hook VFS chain (`iterate_dir`, `filename_lookup`, `do_filp_open`, `path_openat`) with superblock-magic fast path (`~1 ns` exit for non-cgroupfs) and pure `d_parent` walk, enforcing the exact same per-caller UID policy (including isolated & SDK sandbox host attribution) while coexisting conflict-free with `FuseVeil` (toggleable in WebUI or via `enable_cgroup=0`).
   - Cross-user (`userId !=`) filtering remains opt-in (off by default), and non-app targets stay visible.
   - Double-buffered shadow state with atomic `TX_BEGIN` / `TX_COMMIT` publishing avoids intermediate states during configuration updates.
 - **KShunt Shared Hook Architecture & Low-Overhead Hooks**:
@@ -47,10 +47,11 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
 > **Note on OS Privacy Space / Built-in App Hiding**:
 > Applications hidden solely by the operating system's built-in privacy space or system app-hide feature are not recorded in HMA-OSS's `config.json`. If a running app hidden by the system still appears in UID priority queries after importing HMA-OSS, either add it to your HMA-OSS template and re-import, or simply add that app/UID in the WebUI **Apps & UIDs -> Apps to Hide** list—global hidden entries automatically overlay onto all HMA-OSS policy slots.
 
-## Companion Project
+## Ecosystem & Companion Projects
 
-- **[FuseVeil](https://github.com/Afefegeb/FuseVeil)** — A companion kernel-level VFS/FUSE shared-storage visibility module for Android 12+ GKI (`5.10 – 6.18`), providing per-UID hiding for custom `/sdcard` paths (e.g. `MT2`, nested paths like `Download/private`), external `XXXX-XXXX` volumes, Unicode 12.1 `Default_Ignorable_Code_Point` (`Android/data` & `Android/obb`) spoofing defense, and mutation semantics consistency.
-  - `fgetpriority` focuses strictly on **UID priority syscalls** (`getpriority` / `setpriority` / `ioprio_*`), while `FuseVeil` focuses strictly on **shared-storage visibility**. Their control channels, hook points, and Tier-2 `raw-veneer` slots are completely orthogonal and designed to run side-by-side with **HMA-OSS** with zero conflict.
+- **[KShunt](https://github.com/Afefegeb/KShunt)** — Shared ARM64 GKI 2.0 kernel hook hub (`core/` submodule, bundled automatically inside the release ZIP) providing the unified 32-slot BTI-safe veneer pool, 4-slot priority RCU VFS chain multiplexer, pure-kernel `isolatedProcess` attribution service, and serialized highest-version boot loader.
+- **[FuseVeil](https://github.com/Afefegeb/FuseVeil)** — Companion kernel-level VFS/FUSE shared-storage visibility module for Android 12+ GKI (`5.10 – 6.18`), providing per-UID hiding for custom `/sdcard` paths (e.g. `MT2`, nested paths like `Download/private`), external `XXXX-XXXX` volumes, Unicode 12.1 `Default_Ignorable_Code_Point` (`Android/data` & `Android/obb`) spoofing defense, and mutation semantics consistency.
+  - Both `fgetpriority` and `FuseVeil` run identically whether installed standalone or side-by-side: they share one `kshunt.ko` instance at runtime with zero VFS hook conflicts, zero double-patching, and independent hot-reload / `rmmod` support alongside **HMA-OSS**.
 
 ## Credits
 

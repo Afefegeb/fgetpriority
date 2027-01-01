@@ -948,7 +948,7 @@ struct FgpConfig {
     bool filter_sandbox = true;
     bool hide_cross_user = false;
     bool require_seccomp = true;
-    bool hide_cgroup = false;
+    bool hide_cgroup = true;
     bool auto_allow_system = true;
     bool hma_auto_sync = false;
 
@@ -1502,7 +1502,7 @@ static int do_sync_once(const std::string &trigger, bool early, bool force) {
         cfg.enabled = true;
         cfg.filter_sandbox = true;
         cfg.require_seccomp = true;
-        cfg.hide_cgroup = false;
+        cfg.hide_cgroup = true;
     }
 
     if (!force && had_conf && !cfg.hma_auto_sync) {

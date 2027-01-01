@@ -194,11 +194,11 @@
         <div class="card list-card">
           <div class="toggle-row">
             <div class="toggle-info">
-              <div class="toggle-title" data-i18n="opt_cgroup_title">隐藏 cgroup UID 目录 (/sys/fs/cgroup/uid_* · 预览)</div>
-              <div class="toggle-desc" data-i18n="opt_cgroup_desc">内核侧当前默认静默（需加载参数 enable_cgroup=1 激活 KShunt 共享 VFS 链），待 FuseVeil 接入 KShunt 后正式默认开启，确保与旧版 FuseVeil 零冲突</div>
+              <div class="toggle-title" data-i18n="opt_cgroup_title">隐藏 cgroup UID 目录 (/sys/fs/cgroup/uid_*)</div>
+              <div class="toggle-desc" data-i18n="opt_cgroup_desc">默认开启（GKI）：通过 KShunt 共享 VFS 链按当前 UID 策略隐藏 /sys/fs/cgroup/uid_&lt;n&gt; 目录及其子项，可与 FuseVeil 无冲突共存</div>
             </div>
             <label class="switch">
-              <input type="checkbox" id="optHideCgroup" />
+              <input type="checkbox" id="optHideCgroup" checked />
               <span class="slider"></span>
             </label>
           </div>
