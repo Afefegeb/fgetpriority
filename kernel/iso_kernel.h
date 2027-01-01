@@ -435,6 +435,10 @@ static noinline void fgp_sniff_zygote_sendmsg(struct socket *sock, struct msghdr
 	if (likely(ss_tgid == 0U || (u32)task_tgid_nr(current) != ss_tgid))
 		return;
 
+	/* Never enter sleepable copy_from_iter()/kmalloc(GFP_KERNEL) from IRQ/softirq/atomic context */
+	if (unlikely(!in_task() || in_atomic()))
+		return;
+
 	if (unlikely(!sock || !sock->sk || !msg))
 		return;
 
