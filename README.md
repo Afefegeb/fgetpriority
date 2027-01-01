@@ -17,8 +17,9 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
   - Cross-user (`userId !=`) filtering remains opt-in (off by default), and non-app targets stay visible.
   - Double-buffered shadow state with atomic `TX_BEGIN` / `TX_COMMIT` publishing avoids intermediate states during configuration updates.
 - **Low-Overhead Kernel Hooks**:
-  - **Raw Branch Patching (Primary)**: replaces `bl find_user` inside the four priority syscalls with a zero-exception hook, unwraps Clang CFI/BTI `.cfi_jt` jump-table stubs, supports LTO-outlined wrappers, and performs cache-line-aligned constant-access lookup before delegating to `find_user()`.
-  - **Kprobe Fallback**: automatically falls back to a syscall-scoped `find_user` kprobe (covering both native ARM64 and compat ARM32 syscalls) if raw patching is out of range or unavailable (note: Kprobe BRK traps introduce a measurable latency difference vs `PRIO_USER=0`; WebUI displays a clickable warning icon when running in Kprobe mode).
+  - **Raw Branch Patching (Primary)**: replaces `bl find_user` inside the four priority syscalls with a single atomic 4-byte branch, unwraps Clang CFI/BTI `.cfi_jt` jump-table stubs, supports LTO-outlined wrappers, and performs cache-line-aligned constant-access lookup before delegating to `find_user()`.
+  - **Core `.text` Alignment Veneer (`raw-veneer`, Automatic Tier-2)**: when excessive vendor LKMs push `fgetpriority.ko` outside ARM64's `±128MB` direct branch range, automatically places a 24-byte pure-instruction veneer (`bti c; movz/movk×3 x16; br x16`, BTI + XOM safe, zero extra `/proc/vmallocinfo` RX pages) in verified dead linker alignment padding inside `[_stext, _etext)` while keeping all syscall hooks single-instruction atomic `BL`s with `synchronize_rcu_tasks()` safe unloading.
+  - **Kprobe Fallback (Tier-3)**: automatically falls back to a syscall-scoped `find_user` kprobe (covering both native ARM64 and compat ARM32 syscalls) if neither direct `BL` nor veneer patching is available (note: Kprobe BRK traps introduce a measurable latency difference vs `PRIO_USER=0`; WebUI displays a clickable warning icon when running in Kprobe mode).
 - **HMA-OSS Config Synchronization & Auto-Sync**:
   - Native `fgp_sync` compiler + zero-polling `inotify` watcher automatically keeps kernel profiles synced whenever local [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) rules (`config.json` / `preset_cache_v2.json`) or installed app UIDs (`/data/system/packages.list`) change, while preserving user manual flags and global hidden overlays (toggleable in WebUI).
   - Built-in WebUI also supports offline JSON import/paste and live auto-sync status.
@@ -44,6 +45,11 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
 
 > **Note on OS Privacy Space / Built-in App Hiding**:
 > Applications hidden solely by the operating system's built-in privacy space or system app-hide feature are not recorded in HMA-OSS's `config.json`. If a running app hidden by the system still appears in UID priority queries after importing HMA-OSS, either add it to your HMA-OSS template and re-import, or simply add that app/UID in the WebUI **Apps & UIDs -> Apps to Hide** list—global hidden entries automatically overlay onto all HMA-OSS policy slots.
+
+## Companion Project
+
+- **[FuseVeil](https://github.com/Afefegeb/FuseVeil)** — A companion kernel-level VFS/FUSE shared-storage visibility module for Android 12+ GKI (`5.10 – 6.18`), providing per-UID hiding for custom `/sdcard` paths (e.g. `MT2`, nested paths like `Download/private`), external `XXXX-XXXX` volumes, Unicode 12.1 `Default_Ignorable_Code_Point` (`Android/data` & `Android/obb`) spoofing defense, and mutation semantics consistency.
+  - `fgetpriority` focuses strictly on **UID priority syscalls** (`getpriority` / `setpriority` / `ioprio_*`), while `FuseVeil` focuses strictly on **shared-storage visibility**. Their control channels, hook points, and Tier-2 `raw-veneer` slots are completely orthogonal and designed to run side-by-side with **HMA-OSS** with zero conflict.
 
 ## Credits
 

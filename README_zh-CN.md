@@ -17,8 +17,9 @@
   - 跨用户过滤（`userId !=`）默认关闭，按需在 WebUI 开启；非应用目标 UID 保持正常可见。
   - 双缓冲影子状态 + 原子事务提交（`TX_BEGIN` / `TX_COMMIT`），重载或保存配置期间不会产生临时全隐藏或半更新状态。
 - **低开销内核 Hook**：
-  - **Raw 分支热补丁（优先）**：仅原地改写 4 个优先级系统调用内的 `bl find_user` 指令，零异常开销；支持解包 Clang CFI/BTI `.cfi_jt` 跳表桩与 LTO 薄包装函数，热路径采用 64 字节缓存行对齐与无分支算术查表。
-  - **Kprobe 自动兜底**：当模块超出 ARM64 `BL` ±128MB 跳转范围或特殊内核不支持时，自动回退到限定优先级系统调用（含原生 64 位与 32 位 compat）的 `find_user` kprobe（注意：Kprobe 的 BRK 异常陷入可能带来耗时侧信道差异，回退时 WebUI 状态栏会显示可点击的警示图标说明）。
+  - **Raw 分支热补丁（Tier-1 优先）**：仅原地改写 4 个优先级系统调用内的单条 4 字节 `bl find_user` 指令，零异常开销；支持解包 Clang CFI/BTI `.cfi_jt` 跳表桩与 LTO 薄包装函数，热路径采用 64 字节缓存行对齐与无分支算术查表。
+  - **核心 `.text` 对齐尾隙跳板（Tier-2 `raw-veneer`）**：当因其他内核模块过多导致 `.ko` 超出 ARM64 `BL` ±128MB 范围时，自动在 `[_stext, _etext)` 经严格符号与禁区校验的死区对齐填充内写入 24 字节纯指令跳板（`bti c; movz/movk×3 x16; br x16`，BTI + XOM 双兼容、零 `/proc/vmallocinfo` 孤儿 RX 页），仍保持全部系统调用点为单条 4 字节原子 `BL`，并配合 `synchronize_rcu_tasks()` 实现安全热卸载。
+  - **Kprobe 自动兜底（Tier-3）**：仅在直跳与跳板均不可用时，回退到限定优先级系统调用（含原生 64 位与 32 位 compat）的 `find_user` kprobe（注意：Kprobe 的 BRK 异常陷入可能带来耗时侧信道差异，回退时 WebUI 状态栏会显示可点击的警示图标说明）。
 - **HMA-OSS 规则同步与自动监听**：
   - 内置原生 `fgp_sync` 编译器与零轮询 `inotify` 事件监听，当本机 [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) 配置（`config.json` / `preset_cache_v2.json`）或已安装应用 UID（`/data/system/packages.list`）变化时自动同步内核规则，同时完整保留用户手动开关与全局叠加隐藏项（可在 WebUI 随时开关）。
   - WebUI 同时支持一键读取本机配置、离线导入/粘贴 JSON 与实时同步状态展示。
@@ -46,6 +47,11 @@
 > 如果某些应用仅通过手机系统自带的**隐私空间**或**应用隐藏**功能进行了隐藏，而没有加入 HMA-OSS 的模板或配置中，HMA-OSS 的 `config.json` 并不会记录这些应用。导入 HMA-OSS 后，若这些正在后台运行的应用仍在 UID 优先级查询中被扫到，你可以：
 > 1. 在 HMA-OSS 对应模板中补充勾选这些应用后，回到本模块 WebUI 重新点击「一键读取本机 HMA-OSS」；或
 > 2. 直接在本模块 WebUI 的 **「应用与 UID → 要隐藏的应用」** 中手动勾选对应应用（或添加其 UID）并保存——全局隐藏列表会自动叠加生效到所有 HMA-OSS 策略槽中，无需改动 HMA-OSS 原配置。
+
+## 姊妹项目
+
+- **[FuseVeil](https://github.com/Afefegeb/FuseVeil)** — 同架构的内核级 VFS/FUSE 共享存储可见性模块（面向 Android 12+ GKI `5.10 – 6.18`），支持 `/sdcard` 自定义目录（如 `MT2`、嵌套路径 `Download/private`）与外置卷 `XXXX-XXXX` 的按 UID 隐藏、Unicode 12.1 零宽/可忽略字符（`Android/data` 与 `Android/obb`）防绕过及目录变更语义一致化。
+  - `fgetpriority` 专注 **UID 优先级系统调用**（`getpriority` / `setpriority` / `ioprio_*`），`FuseVeil` 专注 **共享存储可见性**，二者控制通道、Hook 点与 Tier-2 `raw-veneer` 跳板槽位完全正交，可与 **HMA-OSS** 无冲突组合使用。
 
 ## 致谢
 
