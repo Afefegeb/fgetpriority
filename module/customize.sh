@@ -50,9 +50,18 @@ if [ -n "$SRC" ]; then
     [ -e "$f" ] && rm -f "$f"
   done
   ui_print "- $(uname -r) -> $(basename "$SRC")"
-  # GKI LKM uses pure-kernel isolatedProcess attribution (Zygote socket sniffer
-  # + VMA/cmdline catch-up); disable the legacy Zygisk bridge by default so
-  # Zygisk never loads or lists this module unless explicitly opted in.
+  # Trim non-matching KShunt hub .ko builds while keeping kshunt.ver + matching KMI
+  if [ -f "$MODPATH/kshunt/kshunt-${KMI}.ko" ]; then
+    for f in "$MODPATH"/kshunt/kshunt-*.ko; do
+      [ -e "$f" ] || continue
+      [ "$f" = "$MODPATH/kshunt/kshunt-${KMI}.ko" ] && continue
+      rm -f "$f"
+    done
+    ui_print "- KShunt Hub ready: kshunt-${KMI}.ko (ver $(cat "$MODPATH/kshunt/kshunt.ver" 2>/dev/null | tr -dc '0-9'))"
+  fi
+  # GKI LKM uses pure-kernel isolatedProcess attribution (via KShunt Hub);
+  # disable the legacy Zygisk bridge by default so Zygisk never loads or lists
+  # this module unless explicitly opted in.
   if [ ! -f /data/adb/fgetpriority/enable_zygisk ] && [ -d "$MODPATH/zygisk" ]; then
     rm -rf "$MODPATH/zygisk.disabled" 2>/dev/null
     mv "$MODPATH/zygisk" "$MODPATH/zygisk.disabled"
@@ -86,6 +95,9 @@ done
 [ -f "$MODPATH/bin/fgpctl" ] && chmod 0755 "$MODPATH/bin/fgpctl"
 [ -f "$MODPATH/bin/fgp_sync" ] && chmod 0755 "$MODPATH/bin/fgp_sync"
 [ -f "$MODPATH/ko/fgetpriority.ko" ] && chmod 0644 "$MODPATH/ko/fgetpriority.ko"
+for f in "$MODPATH"/kshunt/*.ko; do
+  [ -e "$f" ] && chmod 0644 "$f"
+done
 if [ -z "$SRC" ] && [ -x "$MODPATH/bin/fgpctl" ] && "$MODPATH/bin/fgpctl" status 2>/dev/null | grep -q '"backend":"kpm"'; then
   ui_print "- Detected active KernelPatch (KPM) driver; userspace/WebUI/Zygisk ready."
 fi

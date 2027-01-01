@@ -148,6 +148,7 @@ filter_isolated=1
 filter_sandbox=1
 hide_cross_user=0
 require_seccomp=1
+hide_cgroup=1
 auto_allow_system=1
 hma_auto_sync=$_auto
 EOF
@@ -214,6 +215,7 @@ compile_and_apply() {
 	filter_sandbox=1
 	hide_cross_user=0
 	require_seccomp=1
+	hide_cgroup=1
 	auto_allow_system=1
 
 	while IFS= read -r line; do
@@ -226,6 +228,7 @@ compile_and_apply() {
 			filter_sandbox=*) filter_sandbox="${line#filter_sandbox=}" ;;
 			hide_cross_user=*) hide_cross_user="${line#hide_cross_user=}" ;;
 			require_seccomp=*) require_seccomp="${line#require_seccomp=}" ;;
+			hide_cgroup=*) hide_cgroup="${line#hide_cgroup=}" ;;
 			auto_allow_system=*) auto_allow_system="${line#auto_allow_system=}" ;;
 		esac
 	done < "$CONF_FILE"
@@ -236,6 +239,7 @@ compile_and_apply() {
 	[ "$filter_sandbox" = "1" ] && flags=$((flags | 4))
 	[ "$hide_cross_user" = "1" ] && flags=$((flags | 8))
 	[ "$require_seccomp" = "1" ] && flags=$((flags | 16))
+	[ "$hide_cgroup" = "1" ] && flags=$((flags | 32))
 
 	# Resolve packages -> appIds for both global rules and dynamic per-caller profiles (1..10000)
 	awk -F '\t' \

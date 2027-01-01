@@ -43,6 +43,8 @@
       badge_legacy: "严格",
       mode_all_desc: "无需勾选名单，直接隐藏除自身外的全部普通应用。易被全量扫描识别，仅作旧模式兼容。",
       sec_uid_rules: "UID 防检测与隔离策略",
+      opt_cgroup_title: "隐藏 cgroup UID 目录 (/sys/fs/cgroup/uid_*)",
+      opt_cgroup_desc: "默认开启：通过 KShunt 共享 VFS 链按当前 UID 策略隐藏 cgroupfs/cgroup2 中的 uid_<n> 目录（可与 FuseVeil 无冲突共存）",
       opt_isolated_title: "过滤隔离进程调用者 (90000–99999)",
       opt_isolated_desc: "默认开启：GKI 下由纯内核被动监听 Zygote 通道并自动补扫已运行进程（零 Zygisk、无需软重启）；非 GKI/KPM 保留 Zygisk 桥兜底，未映射时安全直通",
       opt_sandbox_title: "过滤 SDK 沙盒调用者 (20000–29999)",
@@ -165,6 +167,8 @@
       badge_legacy: "Strict",
       mode_all_desc: "Hides all regular apps except self with no list needed. Detectable by full-range scans.",
       sec_uid_rules: "UID Anti-Detection & Isolation",
+      opt_cgroup_title: "Hide cgroup UID Directories (/sys/fs/cgroup/uid_*)",
+      opt_cgroup_desc: "On by default: hides uid_<n> entries in cgroupfs/cgroup2 via KShunt shared VFS chain using the exact same UID policy (coexists cleanly with FuseVeil).",
       opt_isolated_title: "Filter Isolated Callers (90000-99999)",
       opt_isolated_desc: "On by default: pure-kernel Zygote sniffer + catch-up scan on GKI (zero Zygisk, no soft reboot needed); legacy Zygisk bridge kept for non-GKI/KPM. Host-self allowed; unmapped fails safe.",
       opt_sandbox_title: "Filter SDK Sandbox Callers (20000-29999)",
@@ -275,6 +279,7 @@
     filter_sandbox: true,
     hide_cross_user: false,
     require_seccomp: true,
+    hide_cgroup: true,
     auto_allow_system: true,
     hma_auto_sync: false,
     hide_pkg: new Set(),
@@ -366,6 +371,7 @@
       filter_sandbox: src.filter_sandbox,
       hide_cross_user: src.hide_cross_user,
       require_seccomp: src.require_seccomp,
+      hide_cgroup: src.hide_cgroup,
       auto_allow_system: src.auto_allow_system,
       hma_auto_sync: !!src.hma_auto_sync,
       hide_pkg: new Set(src.hide_pkg),
@@ -423,6 +429,7 @@
       else if (k === "filter_sandbox") cfg.filter_sandbox = v === "1";
       else if (k === "hide_cross_user") cfg.hide_cross_user = v === "1";
       else if (k === "require_seccomp") cfg.require_seccomp = v === "1";
+      else if (k === "hide_cgroup") cfg.hide_cgroup = v === "1";
       else if (k === "auto_allow_system") cfg.auto_allow_system = v === "1";
       else if (k === "hma_auto_sync") cfg.hma_auto_sync = v === "1";
       else if (k === "hide_pkg" && v) cfg.hide_pkg.add(v);
@@ -488,6 +495,7 @@
       `filter_sandbox=${cfg.filter_sandbox ? 1 : 0}`,
       `hide_cross_user=${cfg.hide_cross_user ? 1 : 0}`,
       `require_seccomp=${cfg.require_seccomp ? 1 : 0}`,
+      `hide_cgroup=${cfg.hide_cgroup ? 1 : 0}`,
       `auto_allow_system=${cfg.auto_allow_system ? 1 : 0}`,
       `hma_auto_sync=${cfg.hma_auto_sync ? 1 : 0}`
     ];
@@ -588,6 +596,10 @@
     if (profCount > 0) parts.push(`${profCount} HMA Profiles`);
     if (isoMapped > 0 || k.filter_isolated) {
       parts.push(lang === "zh" ? `隔离映射 ${isoMapped}` : `ISO ${isoMapped}`);
+    }
+    if (k.cgroup_active) {
+      const cgHits = Number(k.cgroup_hits || 0);
+      parts.push(lang === "zh" ? `cgroup 拦截 ${cgHits}` : `cgroup ${cgHits}`);
     }
     meta.textContent = parts.join(" · ");
     const kprobeWarnBtn = $("kprobeWarnBtn");
@@ -760,6 +772,7 @@
     $("optFilterSandbox").checked = config.filter_sandbox;
     $("optHideCrossUser").checked = config.hide_cross_user;
     $("optRequireSeccomp").checked = config.require_seccomp;
+    if ($("optHideCgroup")) $("optHideCgroup").checked = config.hide_cgroup;
     $("optAutoAllowSystem").checked = config.auto_allow_system;
     if ($("optHmaAutoSync")) $("optHmaAutoSync").checked = !!config.hma_auto_sync;
 
@@ -1116,7 +1129,8 @@
         filter_isolated: true,
         filter_sandbox: true,
         hide_cross_user: false,
-        require_seccomp: true
+        require_seccomp: true,
+        hide_cgroup: true
       },
       counts: { hide: 2, allow: 5, scope: 0, exempt: 0 }
     };
@@ -1280,6 +1294,7 @@
     bindToggle("optFilterSandbox", "filter_sandbox");
     bindToggle("optHideCrossUser", "hide_cross_user");
     bindToggle("optRequireSeccomp", "require_seccomp");
+    if ($("optHideCgroup")) bindToggle("optHideCgroup", "hide_cgroup");
     bindToggle("optAutoAllowSystem", "auto_allow_system");
     if ($("optHmaAutoSync")) {
       $("optHmaAutoSync").addEventListener("change", (e) => {

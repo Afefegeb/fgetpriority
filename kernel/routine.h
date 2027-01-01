@@ -81,14 +81,16 @@
 #define FGP_FLAG_FILTER_SANDBOX  (1U << 2)
 #define FGP_FLAG_HIDE_CROSS_USER (1U << 3)
 #define FGP_FLAG_REQUIRE_SECCOMP (1U << 4)
-#define FGP_FLAG_MASK            0x1FU
+#define FGP_FLAG_HIDE_CGROUP     (1U << 5)
+#define FGP_FLAG_MASK            0x3FU
 
 /*
- * Safe stealth defaults: filter-isolated (fail-safe pass-through when unmapped)
- * and filter-sandbox (deterministic host = c_app - 10000) are ON by default;
+ * Safe stealth defaults: filter-isolated (fail-safe pass-through when unmapped),
+ * filter-sandbox (deterministic host = c_app - 10000), and hide-cgroup
+ * (/sys/fs/cgroup/uid_<n> via KShunt VFS chain) are ON by default;
  * hide-cross-user remains opt-in.
  */
-#define FGP_DEFAULT_FLAGS (FGP_FLAG_ENABLED | FGP_FLAG_FILTER_ISOLATED | FGP_FLAG_FILTER_SANDBOX | FGP_FLAG_REQUIRE_SECCOMP)
+#define FGP_DEFAULT_FLAGS (FGP_FLAG_ENABLED | FGP_FLAG_FILTER_ISOLATED | FGP_FLAG_FILTER_SANDBOX | FGP_FLAG_REQUIRE_SECCOMP | FGP_FLAG_HIDE_CGROUP)
 
 /*
  * Stealth root-only in-band control protocol via native ARM64 sys_getpriority:
@@ -152,6 +154,8 @@
 #define FGP_STAT_ISO_QUERY       0x0002U /* Query host_appid for x3=full iso_uid */
 #define FGP_STAT_PROFILE_COUNT   0x0003U /* Exact count of active bound profiles (0..10000) */
 #define FGP_STAT_PKG_COUNT       0x0004U /* Count of entries in active kernel pkg_map */
+#define FGP_STAT_CGROUP_HITS     0x0005U /* Total cgroup uid_<n> hide hits */
+#define FGP_STAT_CGROUP_ACTIVE   0x0006U /* 1 if KShunt cgroup VFS chain is active, else 0 */
 #define FGP_STAT_HIDE_BASE       0x4000U /* + (appId - 10000) */
 #define FGP_STAT_ALLOW_BASE      0x8000U /* + (appId - 10000) */
 #define FGP_STAT_SCOPE_BASE      0xC000U /* + (appId - 10000) */
@@ -365,12 +369,140 @@ static inline u32 fgp_pkg_lookup_name(const char *name, size_t len)
 	return fgp_pkg_lookup_hash(fgp_fnv1a_64(name, len));
 }
 
-/* Forward hook for scheduling sleepable VMA catch-up scan on ss_tgid / pkg_map updates */
+/* Cgroup VFS hiding runtime state & hit counter */
+static bool fgp_cgroup_vfs_active = false;
 #ifdef __KERNEL__
-static inline void fgp_schedule_iso_vma_scan(void);
+static atomic64_t fgp_cgroup_hide_hits = ATOMIC64_INIT(0);
+
+static __always_inline void fgp_cgroup_record_hit(void)
+{
+	atomic64_inc(&fgp_cgroup_hide_hits);
+}
+
+static inline u64 fgp_cgroup_get_hits(void)
+{
+	return (u64)atomic64_read(&fgp_cgroup_hide_hits);
+}
 #else
-static inline void fgp_schedule_iso_vma_scan(void) {}
+static u64 fgp_cgroup_hide_hits = 0ULL;
+
+static inline void fgp_cgroup_record_hit(void)
+{
+	fgp_cgroup_hide_hits++;
+}
+
+static inline u64 fgp_cgroup_get_hits(void)
+{
+	return fgp_cgroup_hide_hits;
+}
 #endif
+
+static __always_inline bool fgp_cgroup_feature_enabled(void)
+{
+	const struct fgp_state *st;
+	u32 flags;
+
+	if (unlikely(!fgp_states))
+		return false;
+	rcu_read_lock();
+	st = &fgp_states[smp_load_acquire(&fgp_active_idx) & 1U];
+	flags = READ_ONCE(st->flags);
+	rcu_read_unlock();
+	return (flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP)) ==
+	       (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
+}
+
+/*
+ * KShunt Hub ISO bridge helpers:
+ *   - iso_set_ss_tgid() & iso_query_host_appid() are lockless and atomic-safe.
+ *   - iso_set_pkg_map() sleeps (mutex + synchronize_rcu inside KShunt), so
+ *     fgp_handle_ctl() NEVER calls it directly; it schedules fgp_pkg_push_work.
+ */
+#if defined(__KERNEL__) && defined(MODULE)
+static __always_inline u32 fgp_ksh_iso_query(u32 iso_user, u32 iso_app)
+{
+	s32 h;
+
+	if (!fgp_ksh_api)
+		return 0U;
+	h = ksh_api_iso_query_host_appid(fgp_ksh_api,
+					 iso_user * AID_USER_OFFSET + iso_app,
+					 NULL);
+	return (h > 0) ? (u32)h : 0U;
+}
+
+static inline void fgp_ksh_iso_set_ss_tgid(u32 tgid)
+{
+	if (fgp_ksh_api)
+		(void)ksh_api_iso_set_ss_tgid(fgp_ksh_api, tgid);
+}
+
+static inline u32 fgp_ksh_iso_mapped_count(void)
+{
+	u32 ksh_cnt = 0U;
+	u32 local_cnt = READ_ONCE(fgp_iso_mapped_cnt);
+
+	if (fgp_ksh_api)
+		ksh_api_iso_get_stats(fgp_ksh_api, NULL, NULL, &ksh_cnt);
+	return (ksh_cnt > local_cnt) ? ksh_cnt : local_cnt;
+}
+
+static void fgp_pkg_push_worker(struct work_struct *work)
+{
+	struct ksh_iso_pkg_entry *buf;
+	u32 cnt = 0U, i;
+
+	(void)work;
+	if (!fgp_ksh_api || !fgp_pkg_tables)
+		return;
+
+	buf = kmalloc_array(FGP_PKG_MAP_MAX, sizeof(*buf), GFP_KERNEL);
+	if (!buf)
+		return;
+
+	rcu_read_lock();
+	{
+		const struct fgp_pkg_table *tbl =
+			&fgp_pkg_tables[smp_load_acquire(&fgp_pkg_active_idx) & 1U];
+		cnt = READ_ONCE(tbl->count);
+		if (cnt > FGP_PKG_MAP_MAX)
+			cnt = FGP_PKG_MAP_MAX;
+		for (i = 0U; i < cnt; i++) {
+			buf[i].pkg_hash = tbl->entries[i].hash;
+			buf[i].app_id = (u32)tbl->entries[i].appid;
+			buf[i].flags = 0U;
+		}
+	}
+	rcu_read_unlock();
+
+	(void)ksh_api_iso_set_pkg_map(fgp_ksh_api, buf, cnt);
+	kfree(buf);
+}
+
+static DECLARE_WORK(fgp_pkg_push_work, fgp_pkg_push_worker);
+
+static inline void fgp_schedule_ksh_pkg_push(void)
+{
+	if (fgp_ksh_api)
+		schedule_work(&fgp_pkg_push_work);
+}
+
+static inline void fgp_ksh_pkg_sync_cancel(void)
+{
+	cancel_work_sync(&fgp_pkg_push_work);
+}
+#else /* !__KERNEL__ || !MODULE */
+static inline u32 fgp_ksh_iso_query(u32 iso_user, u32 iso_app)
+{
+	(void)iso_user;
+	(void)iso_app;
+	return 0U;
+}
+static inline void fgp_ksh_iso_set_ss_tgid(u32 tgid) { (void)tgid; }
+static inline u32 fgp_ksh_iso_mapped_count(void) { return READ_ONCE(fgp_iso_mapped_cnt); }
+static inline void fgp_schedule_ksh_pkg_push(void) {}
+static inline void fgp_ksh_pkg_sync_cancel(void) {}
+#endif /* __KERNEL__ && MODULE */
 
 /* Async shadow buffer resize state (runs in sleepable workqueue context) */
 static bool fgp_alloc_busy = false;
@@ -808,12 +940,12 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	u32 res = 0U;
 	bool ok = false;
 
-	/* Lock-free root-only registration of authorized system_server tgid (+ async VMA catch-up) */
+	/* Lock-free root-only registration of authorized system_server tgid (+ KShunt forwarding) */
 	if (op == FGP_OP_SET_CALLER_MODE && arg == FGP_SS_TGID_ARG) {
 		u32 new_tgid = (u32)x3;
 		WRITE_ONCE(fgp_ss_tgid, new_tgid);
 		if (new_tgid > 0U)
-			fgp_schedule_iso_vma_scan();
+			fgp_ksh_iso_set_ss_tgid(new_tgid);
 		uregs->regs[2] = FGP_CTL_ACK_MAGIC;
 		return INVALID_UID;
 	}
@@ -860,8 +992,8 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			}
 		}
 		spin_unlock(&fgp_ctl_lock);
-		if (ok && arg == FGP_PKG_MAP_COMMIT_ARG && READ_ONCE(fgp_ss_tgid) > 0U)
-			fgp_schedule_iso_vma_scan();
+		if (ok && arg == FGP_PKG_MAP_COMMIT_ARG)
+			fgp_schedule_ksh_pkg_push();
 		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
 		return INVALID_UID;
 	}
@@ -889,7 +1021,9 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		u32 iso_app = iso_uid - iso_user * AID_USER_OFFSET;
 
 		if (iso_user <= MAX_ANDROID_USER_ID && is_isolated_appid(iso_app)) {
-			res = fgp_iso_table_get(iso_user, iso_app);
+			res = fgp_ksh_iso_query(iso_user, iso_app);
+			if (!res)
+				res = fgp_iso_table_get(iso_user, iso_app);
 			ok = true;
 		}
 		uregs->regs[2] = ok ? (FGP_CTL_ACK_MAGIC | (u64)res) : FGP_CTL_NACK_MAGIC;
@@ -929,7 +1063,7 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 				ok = true;
 			}
 		} else if (arg == FGP_STAT_ISO_COUNT) {
-			res = READ_ONCE(fgp_iso_mapped_cnt);
+			res = fgp_ksh_iso_mapped_count();
 			ok = true;
 		} else if (arg == FGP_STAT_PROFILE_COUNT) {
 			res = act->active_profiles;
@@ -938,6 +1072,13 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			res = fgp_pkg_tables
 				? READ_ONCE(fgp_pkg_tables[smp_load_acquire(&fgp_pkg_active_idx) & 1U].count)
 				: 0U;
+			ok = true;
+		} else if (arg == FGP_STAT_CGROUP_HITS) {
+			u64 hits = fgp_cgroup_get_hits();
+			res = (hits > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (u32)hits;
+			ok = true;
+		} else if (arg == FGP_STAT_CGROUP_ACTIVE) {
+			res = READ_ONCE(fgp_cgroup_vfs_active) ? 1U : 0U;
 			ok = true;
 		} else if (arg >= FGP_STAT_HIDE_BASE && arg < FGP_STAT_HIDE_BASE + APPID_COUNT) {
 			if (slot <= act->num_slots) {
@@ -1219,8 +1360,11 @@ static __always_inline u32 fgp_lookup_iso_host(u32 c_uid, u32 c_app)
 			if (p_uid == c_uid) {
 				if (is_regular_appid(p_app))
 					ph = p_app;
-				else if (is_isolated_appid(p_app))
-					ph = fgp_iso_table_get(p_uid, p_app);
+				else if (is_isolated_appid(p_app)) {
+					ph = fgp_ksh_iso_query(p_uid, p_app);
+					if (!ph)
+						ph = fgp_iso_table_get(p_uid, p_app);
+				}
 			}
 		}
 		rcu_read_unlock();
@@ -1228,7 +1372,58 @@ static __always_inline u32 fgp_lookup_iso_host(u32 c_uid, u32 c_app)
 			return ph;
 	}
 #endif
+	{
+		u32 kh = fgp_ksh_iso_query(c_uid, c_app);
+		if (kh)
+			return kh;
+	}
 	return fgp_iso_table_get(c_uid, c_app);
+}
+
+/*
+ * Fast caller-only eligibility check (used by cgroup_hide dir_begin to skip
+ * unscoped / exempt / non-app callers before iterating directory entries).
+ */
+static __always_inline bool fgp_caller_is_filtered(void)
+{
+	kuid_t cuid = current_uid();
+	u32 cval = cuid.val;
+	u32 c_uid = uid_to_userid(cval);
+	u32 c_app = cval - c_uid * AID_USER_OFFSET;
+	u32 flags, host_app, eff;
+	bool active = false;
+
+	if (!uid_valid(cuid) || c_uid > MAX_ANDROID_USER_ID || c_app < MIN_APP_PROCESS_UID)
+		return false;
+
+	rcu_read_lock();
+	{
+		const struct fgp_state *st = &fgp_states[smp_load_acquire(&fgp_active_idx) & 1U];
+		flags = st->flags;
+		if (!(flags & FGP_FLAG_ENABLED) ||
+		    ((flags & FGP_FLAG_REQUIRE_SECCOMP) && !is_seccomp_enabled())) {
+			rcu_read_unlock();
+			return false;
+		}
+		if (is_regular_appid(c_app)) {
+			host_app = c_app;
+		} else if (is_sandbox_appid(c_app) && (flags & FGP_FLAG_FILTER_SANDBOX)) {
+			host_app = c_app - (MIN_SDK_SANDBOX_UID - MIN_APP_PROCESS_UID);
+		} else if (is_isolated_appid(c_app) && (flags & FGP_FLAG_FILTER_ISOLATED)) {
+			host_app = fgp_lookup_iso_host(c_uid, c_app);
+			if (!is_regular_appid(host_app)) {
+				rcu_read_unlock();
+				return false;
+			}
+		} else {
+			rcu_read_unlock();
+			return false;
+		}
+		eff = (u32)st->caller_eff[host_app - MIN_APP_PROCESS_UID];
+		active = (eff != FGP_CALLER_EFF_PASS);
+	}
+	rcu_read_unlock();
+	return active;
 }
 
 /*

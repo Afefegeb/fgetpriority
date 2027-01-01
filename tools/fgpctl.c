@@ -47,6 +47,7 @@ typedef unsigned long size_t;
 #define FGP_FLAG_FILTER_SANDBOX  (1U << 2)
 #define FGP_FLAG_HIDE_CROSS_USER (1U << 3)
 #define FGP_FLAG_REQUIRE_SECCOMP (1U << 4)
+#define FGP_FLAG_HIDE_CGROUP     (1U << 5)
 
 #define FGP_CTL_MAGIC            0xF6900000U
 #define FGP_CTL_IN_MAGIC         0x000000005A5A0000ULL
@@ -90,6 +91,8 @@ typedef unsigned long size_t;
 #define FGP_STAT_ISO_QUERY       0x0002U
 #define FGP_STAT_PROFILE_COUNT   0x0003U
 #define FGP_STAT_PKG_COUNT       0x0004U
+#define FGP_STAT_CGROUP_HITS     0x0005U
+#define FGP_STAT_CGROUP_ACTIVE   0x0006U
 #define FGP_STAT_HIDE_BASE       0x4000U
 #define FGP_STAT_ALLOW_BASE      0x8000U
 #define FGP_STAT_SCOPE_BASE      0xC000U
@@ -776,11 +779,15 @@ static int cmd_status(void)
 	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_ISO_COUNT, 0, &iso_mapped);
 	uint32_t pkg_map = 0;
 	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_PKG_COUNT, 0, &pkg_map);
+	uint32_t cgroup_hits = 0;
+	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_CGROUP_HITS, 0, &cgroup_hits);
+	uint32_t cgroup_active = 0;
+	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_CGROUP_ACTIVE, 0, &cgroup_active);
 
 	uint32_t btype = (packed & 0x3U) | (((packed >> 5) & 0x3U) << 2);
 	uint32_t mode = (packed >> 2) & 0x3U;
 	uint32_t cmode = (packed >> 4) & 0x1U;
-	uint32_t flags = (packed >> 8) & 0x1FU;
+	uint32_t flags = (packed >> 8) & 0x3FU;
 	uint32_t active_profiles = (packed >> 16) & 0xFFU;
 	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_PROFILE_COUNT, 0, &active_profiles);
 
@@ -820,6 +827,12 @@ static int cmd_status(void)
 	out_str((flags & FGP_FLAG_HIDE_CROSS_USER) ? "true" : "false");
 	out_str(",\"require_seccomp\":");
 	out_str((flags & FGP_FLAG_REQUIRE_SECCOMP) ? "true" : "false");
+	out_str(",\"hide_cgroup\":");
+	out_str((flags & FGP_FLAG_HIDE_CGROUP) ? "true" : "false");
+	out_str(",\"cgroup_active\":");
+	out_str(cgroup_active ? "true" : "false");
+	out_str(",\"cgroup_hits\":");
+	out_i64(cgroup_hits);
 	out_str("}\n");
 	return 0;
 }

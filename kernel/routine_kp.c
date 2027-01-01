@@ -12,7 +12,7 @@
 static struct kprobe *init_kprobe(const char *name, kprobe_pre_handler_t handler)
 {
 	struct kprobe *kp = kzalloc(sizeof(struct kprobe), GFP_KERNEL | __GFP_NOFAIL);
-	uintptr_t addr = fgp_unwrap_cfi_jt((uintptr_t)kallsyms_lookup_name(name));
+	uintptr_t addr = ksh_client_unwrap_cfi_jt((uintptr_t)kallsyms_lookup_name(name));
 
 	if (addr)
 		kp->addr = (kprobe_opcode_t *)addr;

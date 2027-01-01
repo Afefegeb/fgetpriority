@@ -31,6 +31,7 @@
 #include <asm/syscall.h>
 #include <asm/unistd.h>
 
+#include <linux/atomic.h>
 #include <linux/bitmap.h>
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
@@ -43,35 +44,26 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/ioprio.h>
-#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/module.h>
-#include <linux/net.h>
-#include <linux/percpu.h>
-#include <linux/preempt.h>
 #include <linux/ptrace.h>
 #include <linux/rcupdate.h>
 #include <linux/resource.h>
 #include <linux/sched.h>
-#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
-#include <linux/sched/task.h>
 #include <linux/slab.h>
-#include <linux/socket.h>
 #include <linux/spinlock.h>
-#include <linux/stop_machine.h>
 #include <linux/string.h>
 #include <linux/syscalls.h>
 #include <linux/thread_info.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
-#include <linux/uio.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
-#include <net/sock.h>
 
 #ifndef __ro_after_init
 #define __ro_after_init

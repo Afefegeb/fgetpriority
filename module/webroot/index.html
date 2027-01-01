@@ -194,6 +194,17 @@
         <div class="card list-card">
           <div class="toggle-row">
             <div class="toggle-info">
+              <div class="toggle-title" data-i18n="opt_cgroup_title">隐藏 cgroup UID 目录 (/sys/fs/cgroup/uid_*)</div>
+              <div class="toggle-desc" data-i18n="opt_cgroup_desc">默认开启：通过 KShunt 共享 VFS 链按当前 UID 策略隐藏 cgroupfs/cgroup2 中的 uid_&lt;n&gt; 目录（可与 FuseVeil 无冲突共存）</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optHideCgroup" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div class="toggle-info">
               <div class="toggle-title" data-i18n="opt_isolated_title">过滤隔离进程调用者 (90000–99999)</div>
               <div class="toggle-desc" data-i18n="opt_isolated_desc">默认开启：GKI 下由纯内核被动监听 Zygote 通道并自动补扫已运行进程（零 Zygisk、无需软重启）；非 GKI/KPM 保留 Zygisk 桥兜底，未映射时安全直通</div>
             </div>

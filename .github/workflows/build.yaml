@@ -4,6 +4,7 @@ on:
   push:
     branches: [ master ]
     paths:
+      - 'core/**'
       - 'module/**'
       - 'kernel/**'
       - 'tools/**'
@@ -50,20 +51,43 @@ jobs:
           submodules: 'recursive'
           fetch-depth: 0
 
-      - name: Build for ${{ matrix.kmi }}
+      - name: Build KShunt Hub and fgetpriority for ${{ matrix.kmi }}
         run: |
-            cd kernel/
             export KDIR=$KERNEL_SRC
-            make -f Makefile.ddk modules
-            llvm-strip -d fgetpriority.ko
-            mv fgetpriority.ko ${{ matrix.kmi }}_arm64_fgetpriority.ko
+            (
+              cd core/kernel/
+              make -f Makefile.ddk modules
+              llvm-strip -d kshunt.ko
+              llvm-nm kshunt.ko | grep -E " [DRG] ksh_hub_api_v1$"
+              mv kshunt.ko kshunt-${{ matrix.kmi }}.ko
+              ls -lh kshunt-${{ matrix.kmi }}.ko
+            )
+            (
+              cd kernel/
+              make -f Makefile.ddk modules
+              llvm-strip -d fgetpriority.ko
+              if llvm-nm fgetpriority.ko | grep -E " U ksh_"; then
+                echo "ERROR: fgetpriority.ko must NOT link against ksh_* symbols (T2 MODVERSIONS rule)!" >&2
+                exit 1
+              fi
+              mv fgetpriority.ko ${{ matrix.kmi }}_arm64_fgetpriority.ko
+              ls -lh ${{ matrix.kmi }}_arm64_fgetpriority.ko
+            )
 
-      - name: Upload ${{ matrix.kmi }}
+      - name: Upload ${{ matrix.kmi }} fgetpriority.ko
         uses: actions/upload-artifact@v7
         with:
           archive: false
           name: "${{ matrix.kmi }}_arm64_fgetpriority.ko"
           path: kernel/${{ matrix.kmi }}_arm64_fgetpriority.ko
+          if-no-files-found: error
+
+      - name: Upload ${{ matrix.kmi }} kshunt.ko
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          name: "kshunt-${{ matrix.kmi }}.ko"
+          path: core/kernel/kshunt-${{ matrix.kmi }}.ko
           if-no-files-found: error
 
   build-ctl:
@@ -163,6 +187,18 @@ jobs:
           path: module/ko
           merge-multiple: true
 
+      - name: Download KShunt hub modules
+        uses: actions/download-artifact@v8
+        with:
+          pattern: "kshunt-*.ko"
+          path: module/kshunt
+          merge-multiple: true
+
+      - name: Bundle KShunt metadata and unified boot loader
+        run: |
+            cp core/kshunt.ver module/kshunt/kshunt.ver
+            cp core/scripts/kshunt_boot.sh module/scripts/kshunt_boot.sh
+
       - name: Download fgpctl
         uses: actions/download-artifact@v8
         with:
@@ -189,24 +225,32 @@ jobs:
             VERSION=$(grep '^version=' module.prop | cut -f2 -d=)
             VERSION_CODE=$(grep '^versionCode=' module.prop | cut -f2 -d=)
             RELEASE_TAG="${VERSION}-${VERSION_CODE}"
+            SHORT_SHA=$(git rev-parse --short=7 HEAD)
             echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
             echo "VERSION_CODE=$VERSION_CODE" >> $GITHUB_OUTPUT
             echo "RELEASE_TAG=$RELEASE_TAG" >> $GITHUB_OUTPUT
             if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.publish_release }}" = "true" ]; then
-              echo "SHOULD_RELEASE=true" >> $GITHUB_OUTPUT
+              SHOULD_RELEASE=true
             elif [ "${{ github.event_name }}" = "push" ] && [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
-              echo "SHOULD_RELEASE=true" >> $GITHUB_OUTPUT
+              SHOULD_RELEASE=true
             else
-              echo "SHOULD_RELEASE=false" >> $GITHUB_OUTPUT
+              SHOULD_RELEASE=false
             fi
-            zip -r "fgetpriority_${RELEASE_TAG}.zip" *
+            echo "SHOULD_RELEASE=$SHOULD_RELEASE" >> $GITHUB_OUTPUT
+            if [ "$SHOULD_RELEASE" = "true" ]; then
+              ZIP_NAME="fgetpriority_${RELEASE_TAG}.zip"
+            else
+              ZIP_NAME="fgetpriority_${RELEASE_TAG}_${SHORT_SHA}.zip"
+            fi
+            echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_OUTPUT
+            zip -r "$ZIP_NAME" *
 
       - name: Upload module ZIP
         uses: actions/upload-artifact@v7
         with:
           archive: false
-          name: fgetpriority_${{ steps.zip.outputs.RELEASE_TAG }}
-          path: module/fgetpriority_${{ steps.zip.outputs.RELEASE_TAG }}.zip
+          name: ${{ steps.zip.outputs.ZIP_NAME }}
+          path: module/${{ steps.zip.outputs.ZIP_NAME }}
           if-no-files-found: error
 
       - name: Generate release notes
@@ -238,7 +282,7 @@ jobs:
           tag_name: ${{ steps.zip.outputs.RELEASE_TAG }}
           body_path: RELEASE_NOTES.md
           files: |
-            module/fgetpriority_${{ steps.zip.outputs.RELEASE_TAG }}.zip
+            module/${{ steps.zip.outputs.ZIP_NAME }}
 
       - name: Update KernelSU update.json
         if: steps.zip.outputs.SHOULD_RELEASE == 'true' && github.ref == 'refs/heads/master'
@@ -252,7 +296,7 @@ jobs:
             }
             EOF
             if ! git diff --quiet update.json; then
-              rm -rf module/ko module/bin module/zygisk module/fgetpriority_*.zip RELEASE_NOTES.md
+              rm -rf module/ko module/bin module/zygisk module/kshunt module/scripts/kshunt_boot.sh module/fgetpriority_*.zip RELEASE_NOTES.md
               git config user.name "github-actions[bot]"
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
               git add update.json

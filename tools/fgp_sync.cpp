@@ -948,6 +948,7 @@ struct FgpConfig {
     bool filter_sandbox = true;
     bool hide_cross_user = false;
     bool require_seccomp = true;
+    bool hide_cgroup = true;
     bool auto_allow_system = true;
     bool hma_auto_sync = false;
 
@@ -1005,6 +1006,7 @@ static void parse_config_text(const std::string &text, FgpConfig &cfg) {
         else if (k == "filter_sandbox") cfg.filter_sandbox = (v == "1");
         else if (k == "hide_cross_user") cfg.hide_cross_user = (v == "1");
         else if (k == "require_seccomp") cfg.require_seccomp = (v == "1");
+        else if (k == "hide_cgroup") cfg.hide_cgroup = (v == "1");
         else if (k == "auto_allow_system") cfg.auto_allow_system = (v == "1");
         else if (k == "hma_auto_sync") cfg.hma_auto_sync = (v == "1");
         else if (k == "hide_pkg" && !v.empty()) cfg.hide_pkg.insert(v);
@@ -1067,6 +1069,7 @@ static std::string serialize_config(const FgpConfig &cfg) {
     out += std::string("filter_sandbox=") + (cfg.filter_sandbox ? "1\n" : "0\n");
     out += std::string("hide_cross_user=") + (cfg.hide_cross_user ? "1\n" : "0\n");
     out += std::string("require_seccomp=") + (cfg.require_seccomp ? "1\n" : "0\n");
+    out += std::string("hide_cgroup=") + (cfg.hide_cgroup ? "1\n" : "0\n");
     out += std::string("auto_allow_system=") + (cfg.auto_allow_system ? "1\n" : "0\n");
     out += std::string("hma_auto_sync=") + (cfg.hma_auto_sync ? "1\n" : "0\n");
 
@@ -1499,6 +1502,7 @@ static int do_sync_once(const std::string &trigger, bool early, bool force) {
         cfg.enabled = true;
         cfg.filter_sandbox = true;
         cfg.require_seccomp = true;
+        cfg.hide_cgroup = true;
     }
 
     if (!force && had_conf && !cfg.hma_auto_sync) {
