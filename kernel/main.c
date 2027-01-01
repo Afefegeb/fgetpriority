@@ -55,7 +55,7 @@ static int fgp_bootstrap_runtime(void)
 		*(volatile uintptr_t *)&kallsyms_lookup_name_fn = lookup_addr;
 		smp_mb();
 		fgp_ksh_api = ksh_client_bind((unsigned long (*)(const char *))lookup_addr,
-					      KSH_HUB_ABI_VER, sizeof(struct ksh_hub_api));
+					      1U, offsetof(struct ksh_hub_api, vfs_register_ex));
 	}
 
 	if (fgp_ksh_api) {

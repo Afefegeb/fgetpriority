@@ -375,6 +375,37 @@ static noinline bool fgp_cgroup_err_extract_uid(int dfd, const char *raw, u32 *u
 	return found;
 }
 
+static noinline bool fgp_cgroup_err_extract_uid_user(int dfd, const char __user *upath,
+						     u32 *uid_out)
+{
+	char ubuf[256];
+	long n;
+
+	if (!upath)
+		return false;
+
+	n = strncpy_from_user(ubuf, upath, sizeof(ubuf));
+	if (n <= 0)
+		return false;
+
+	if ((size_t)n < sizeof(ubuf))
+		return fgp_cgroup_err_extract_uid(dfd, ubuf, uid_out);
+
+	/* Path >= 256 bytes: fall back to full PATH_MAX heap copy on rare error path */
+	{
+		char *kbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+		bool found = false;
+
+		if (!kbuf)
+			return false;
+		n = strncpy_from_user(kbuf, upath, PATH_MAX);
+		if (n > 0 && n < PATH_MAX)
+			found = fgp_cgroup_err_extract_uid(dfd, kbuf, uid_out);
+		kfree(kbuf);
+		return found;
+	}
+}
+
 static bool fgp_cg_dir_begin(struct ksh_dir_iter_ctx *ctx)
 {
 	if (!ctx || !ctx->file || !ctx->file->f_path.dentry)
@@ -491,6 +522,41 @@ static int fgp_cg_path_openat_post(struct ksh_path_openat_ctx *ctx)
 	return KSH_ACT_CONTINUE;
 }
 
+static int fgp_cg_user_path_post(struct ksh_user_path_ctx *ctx)
+{
+	u32 uid = 0;
+
+	if (!ctx)
+		return KSH_ACT_CONTINUE;
+
+	if (likely(ctx->orig_ret == 0)) {
+		if (!ctx->path || !ctx->path->dentry)
+			return KSH_ACT_CONTINUE;
+		if (!fgp_is_cgroup_sb(ctx->path->dentry->d_sb))
+			return KSH_ACT_CONTINUE;
+		if (fgp_cgroup_caller_fast_skip())
+			return KSH_ACT_CONTINUE;
+		if (!fgp_cgroup_dentry_extract_uid(ctx->path->dentry, &uid))
+			return KSH_ACT_CONTINUE;
+	} else {
+		if (!fgp_is_cgroup_leak_err(ctx->orig_ret))
+			return KSH_ACT_CONTINUE;
+		if (fgp_cgroup_caller_fast_skip())
+			return KSH_ACT_CONTINUE;
+		if (!ctx->upath)
+			return KSH_ACT_CONTINUE;
+		if (!fgp_cgroup_err_extract_uid_user(ctx->dfd, ctx->upath, &uid))
+			return KSH_ACT_CONTINUE;
+	}
+
+	if (getpriority_should_swap(KUIDT_INIT(uid))) {
+		fgp_cgroup_record_hit();
+		ctx->override_err = -ENOENT;
+		return KSH_ACT_BLOCK;
+	}
+	return KSH_ACT_CONTINUE;
+}
+
 static const struct ksh_vfs_ops fgp_cgroup_vfs_ops = {
 	.name             = "fget_cgroup",
 	.priority         = 20,
@@ -499,6 +565,7 @@ static const struct ksh_vfs_ops fgp_cgroup_vfs_ops = {
 	.lookup_post      = fgp_cg_lookup_post,
 	.filp_open_post   = fgp_cg_filp_open_post,
 	.path_openat_post = fgp_cg_path_openat_post,
+	.user_path_post   = fgp_cg_user_path_post,
 };
 
 /*
@@ -519,11 +586,20 @@ static void fgp_cgroup_reconcile(void)
 	want = enable_cgroup && fgp_cgroup_feature_enabled();
 
 	if (want && !fgp_cgroup_vfs_handle) {
-		int ret = ksh_api_vfs_register(fgp_ksh_api, &fgp_cgroup_vfs_ops,
-					       &fgp_cgroup_vfs_handle);
+		int ret = ksh_api_vfs_register_ex(fgp_ksh_api, &fgp_cgroup_vfs_ops,
+						  sizeof(fgp_cgroup_vfs_ops),
+						  &fgp_cgroup_vfs_handle);
+		bool has_user_path = true;
+
+		if (ret == -EOPNOTSUPP) {
+			has_user_path = false;
+			ret = ksh_api_vfs_register(fgp_ksh_api, &fgp_cgroup_vfs_ops,
+						   &fgp_cgroup_vfs_handle);
+		}
 		if (ret == 0) {
 			WRITE_ONCE(fgp_cgroup_vfs_active, true);
-			pr_info("cgroup_hide: armed via KShunt VFS chain (priority=20)\n");
+			pr_info("cgroup_hide: armed via KShunt VFS chain (priority=20, hooks=%u)\n",
+				has_user_path ? 5U : 4U);
 		} else {
 			fgp_cgroup_vfs_handle = NULL;
 			WRITE_ONCE(fgp_cgroup_vfs_active, false);

@@ -14,7 +14,7 @@
 - **一致性与安全默认项**：
   - **SDK 沙盒精准归属（`20000..29999`，默认开启）**：内核按 AOSP 固定偏移（`host_app = appId - 10000`）直接继承宿主应用对应的策略槽与免过滤状态，并始终放行对宿主自身的查询，避免主进程与沙盒反差。
   - **隔离进程宿主归属（`90000..99999`，默认开启，GKI 零 Zygisk）**：由随包内置的 **[KShunt](https://github.com/Afefegeb/KShunt)** 内核底座统一驱动——结合多用户隔离无锁宿主表（优先实时 `app_zygote` 父进程继承，未映射安全直通）、被动 Zygote `AF_UNIX` 嗅探（`security_socket_sendmsg` / `sock_sendmsg` + 4 槽有状态 `StreamParser` + 4 阶段 `inflight` 安全热卸载）与异步 VMA + `cmdline` 存量补扫——**无需 Zygisk、热加载免软重启**，且 GKI 安装时默认移除 `zygisk/` 目录不出现在 Zygisk 模块列表（非 GKI/KPM 保持自动保留 Zygisk 桥兜底）。
-  - **cgroup UID 目录隐藏（`/sys/fs/cgroup/uid_*`，GKI 默认开启）**：通过 KShunt 共享 4 钩子 VFS 链（`iterate_dir`、`filename_lookup`、`do_filp_open`、`path_openat`）叠加 superblock 魔数快筛（非 cgroupfs 约 `1 ns` 放行）与纯 `d_parent` 回溯，沿用完全一致的按调用者 UID 策略（含隔离进程与 SDK 沙盒宿主归属）隐藏 `/sys/fs/cgroup/uid_<n>` 目录及其子项，并与 `FuseVeil` 零冲突共存（支持在 WebUI 随时开关或通过 `enable_cgroup=0` 关闭）。
+  - **cgroup UID 目录隐藏（`/sys/fs/cgroup/uid_*`，GKI 默认开启）**：通过 KShunt 共享 5 钩子 VFS 链（`iterate_dir`、`filename_lookup`、`do_filp_open`、`path_openat`、`user_path_at`）叠加 superblock 魔数快筛（非 cgroupfs 约 `1 ns` 放行）、纯 `d_parent` 回溯、`-EACCES`/`-ENOENT` 存在性侧信道封堵与动态 0↔1 钩子生命周期（关闭时彻底摘链零侵入），沿用完全一致的按调用者 UID 策略隐藏 `/sys/fs/cgroup/uid_<n>` 目录及其子项，并与 `FuseVeil` 零冲突共存。
   - 跨用户过滤（`userId !=`）默认关闭，按需在 WebUI 开启；非应用目标 UID 保持正常可见。
   - 双缓冲影子状态 + 原子事务提交（`TX_BEGIN` / `TX_COMMIT`），重载或保存配置期间不会产生临时全隐藏或半更新状态。
 - **KShunt 共享 Hook 引擎与低开销内核钩子**：
