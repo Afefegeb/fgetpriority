@@ -1,3 +1,27 @@
+## v0.2.0 (versionCode 15)
+
+### 中文说明
+- **GKI 纯内核 `isolatedProcess`（`90000..99999`）零 Zygisk 归属引擎，默认关闭并隐藏 Zygisk 桥**：
+  - **纯内核 Zygote `AF_UNIX` 被动嗅探**：在 `[_stext, _etext)` 上采用单条 4 字节原子 `B/BL` 补丁 + 多槽位 Tier-2 `raw-veneer` 池（与 `FuseVeil` 共存避让），首选跨编译单元、不受 ThinLTO 内联影响且不在写缓冲阻塞的 `security_socket_sendmsg()`（0 callsites 时自动回退 `sock_sendmsg()`），零用户态注入、热加载免软重启
+  - **4 槽有状态内核 `StreamParser` & 极速门控**：按 `struct sock *` 维护 4 槽拼接流，支持 `8192B` 单次非破坏性 `iov_iter` 浅拷贝、多包/行中任意拆包及独立 `<argc>\n` 短头拆包；入口严格门控 `fgp_ss_tgid`（~1ns 直返）、`!in_task() || in_atomic()` 防中断/原子上下文、`sk_peer_lock` 锁外拷贝及 24B 栈前缀零分配快筛；支持 5–8 位多用户/双开隔离 UID（如 `1099012`、`99999005`），按 `--package-name=` > `--app-data-dir=` > `--nice-name=` 归属，并自动过滤通用 WebView Provider 防止误标（同时保留 Chrome 浏览器自身渲染进程归属）
+  - **跨 5.10–6.18 KMI 存量进程异步补扫**：在 `workqueue` 睡眠上下文中通过动态解析的 `find_vma()` + `d_parent`（覆盖 Android 10–16 `/data/app`、预装 `/(priv-)?app/<pkg>` 及 `/data/user*`）叠加 `get_cmdline()` 兜底（覆盖非包名目录的预装系统应用），在登记 `ss-pid` 与提交包映射表时自动补全已存活隔离进程
+  - **4 阶段 per-CPU `inflight` 安全热卸载 + ARMv8.5 BTI-c 目标校验**：热 `rmmod` 严格按 `rollback → synchronize_rcu_tasks → wait inflight==0 → synchronize_rcu_tasks → unpatch` 排空睡眠钩子，并在 `CONFIG_ARM64_BTI_KERNEL=y` 上发射长距 `BR x16` 前校验目标首指令为合法 `bti c`/`bti jc`/`paciasp`/`pacibsp` 着陆点
+  - **包映射表与 `system_server` PID 自动自愈**：内核新增只读 `FGP_STAT_PKG_COUNT`（`fgpctl status` 输出 `pkg_map`，新增 `fgpctl iso pkg-count` / `sync-pkgs`）；`fgp_sync` 接入 15 秒极低开销心跳（ARM64 内联 `svc #0` 零 `fork()` 巡检），自动自愈 `system_server` 软重启换 PID 与手动热重载 `.ko` 后的空表状态
+  - **GKI 默认彻底停用 Zygisk 桥**：安装脚本 `customize.sh` 在匹配到 GKI `.ko` 时默认将 `zygisk/` 移至 `zygisk.disabled/`，不再被 Zygisk 加载、也不会出现在 Zygisk 已加载模块列表中（如需在 Kprobe 回退等特殊场景启用旧桥，创建 `/data/adb/fgetpriority/enable_zygisk` 后重刷即可；非 GKI/KPM 安装保持自动启用 Zygisk 桥兜底）
+- **姊妹项目推荐 — [FuseVeil](https://github.com/Afefegeb/FuseVeil)**：
+  - 如果你还需要**隐藏外部存储（`/sdcard/Android/data`、`obb`、`media` 及自定义目录如 `MT2` 等）路径、对抗零宽字符/路径遍历探测**，欢迎搭配我们的全新独立内核级姊妹项目 **[FuseVeil](https://github.com/Afefegeb/FuseVeil)**（同源内核分支热补丁与跳板架构，可与 `fgetpriority` 无缝共存，专注于文件系统/存储层路径隐藏，互补 `fgetpriority` 的 UID 优先级隐藏）。
+
+### English
+- **Pure-kernel zero-Zygisk `isolatedProcess` (`90000..99999`) attribution on GKI (Zygisk bridge disabled & unlisted by default)**:
+  - **Pure-kernel passive Zygote `AF_UNIX` sniffer**: uses single 4-byte atomic `B/BL` patching + multi-slot Tier-2 `raw-veneer` pool (coexists cleanly with `FuseVeil`) targeting cross-TU `security_socket_sendmsg()` (immune to ThinLTO inlining & non-blocking on full socket buffers, with `sock_sendmsg()` fallback)—zero userspace injection and no soft reboot required
+  - **Stateful 4-slot kernel `StreamParser` & strict fast gates**: tracks active Zygote `struct sock *` streams up to `8192B`/write via non-destructive `iov_iter` shallow copies, handling arbitrary multi-write, mid-line, and standalone `<argc>\n` header splits; gated by `fgp_ss_tgid` (~1ns fast return), `!in_task() || in_atomic()`, `sk_peer_lock` snapshot before sleepable copies, and zero-alloc 24B prefix filtering; supports 5–8 digit multi-user/dual-app isolated UIDs (`--package-name=` > `--app-data-dir=` > `--nice-name=`) and skips generic WebView provider packages while preserving Chrome browser's own renderers
+  - **KMI-universal (5.10–6.18) sleepable catch-up scan**: async `workqueue` scans already-running isolated processes via `kallsyms`-resolved `find_vma()` + `d_parent` walk (`/data/app`, preinstalled `/(priv-)?app/<pkg>`, `/data/user*`) with `get_cmdline()` fallback for preinstalled system apps, triggered automatically on `ss-pid` registration and `pkg_map` commits
+  - **4-stage per-CPU `inflight` safe hot-unload & ARMv8.5 BTI-c landing-pad validation**: drains sleepable socket-sniffer hooks cleanly on hot `rmmod`, and verifies `bti c` / `bti jc` / `paciasp` / `pacibsp` landing pads before emitting long-range `BR x16` on `CONFIG_ARM64_BTI_KERNEL=y`
+  - **Self-healing `pkg_map` & `system_server` PID watchdog**: adds `FGP_STAT_PKG_COUNT` (`fgpctl status` `pkg_map` field, `fgpctl iso pkg-count` / `sync-pkgs`) and a 15-second zero-fork ARM64 `svc #0` heartbeat in `fgp_sync` that self-heals both `system_server` soft-restarts and manual `.ko` reloads
+  - **Zygisk bridge disabled by default on GKI**: `customize.sh` moves `zygisk/` to `zygisk.disabled/` on GKI installs so Zygisk never loads or lists `fgetpriority` (opt in via `/data/adb/fgetpriority/enable_zygisk` if ever needed for Kprobe fallback; non-GKI/KPM installs keep the Zygisk bridge active automatically)
+- **Companion Project — [FuseVeil](https://github.com/Afefegeb/FuseVeil)**:
+  - Need **kernel-level shared-storage path hiding** (such as `/sdcard/Android/data`, `obb`, `media`, or custom directories like `MT2`, with anti-zero-width-character and traversal-probe defense)? Check out our new standalone companion project **[FuseVeil](https://github.com/Afefegeb/FuseVeil)**—built on the same raw branch-patching & veneer architecture, coexisting cleanly with `fgetpriority` to cover the storage/filesystem layer alongside `fgetpriority`'s UID priority hiding.
+
 ## v0.1.9 (versionCode 14)
 
 ### 中文说明

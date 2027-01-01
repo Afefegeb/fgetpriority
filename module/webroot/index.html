@@ -195,7 +195,7 @@
           <div class="toggle-row">
             <div class="toggle-info">
               <div class="toggle-title" data-i18n="opt_isolated_title">过滤隔离进程调用者 (90000–99999)</div>
-              <div class="toggle-desc" data-i18n="opt_isolated_desc">默认开启：通过 system_server 桥接精准继承宿主策略槽并放行宿主自身，未映射时安全直通（新安装/更新后需重启或软重启生效）</div>
+              <div class="toggle-desc" data-i18n="opt_isolated_desc">默认开启：GKI 下由纯内核被动监听 Zygote 通道并自动补扫已运行进程（零 Zygisk、无需软重启）；非 GKI/KPM 保留 Zygisk 桥兜底，未映射时安全直通</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="optFilterIsolated" checked />

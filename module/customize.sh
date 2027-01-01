@@ -50,6 +50,14 @@ if [ -n "$SRC" ]; then
     [ -e "$f" ] && rm -f "$f"
   done
   ui_print "- $(uname -r) -> $(basename "$SRC")"
+  # GKI LKM uses pure-kernel isolatedProcess attribution (Zygote socket sniffer
+  # + VMA/cmdline catch-up); disable the legacy Zygisk bridge by default so
+  # Zygisk never loads or lists this module unless explicitly opted in.
+  if [ ! -f /data/adb/fgetpriority/enable_zygisk ] && [ -d "$MODPATH/zygisk" ]; then
+    rm -rf "$MODPATH/zygisk.disabled" 2>/dev/null
+    mv "$MODPATH/zygisk" "$MODPATH/zygisk.disabled"
+    ui_print "- Pure-kernel isolatedProcess active; Zygisk bridge disabled by default"
+  fi
 else
   # Nothing here can load: the kernel refuses another KMI's vermagic, and the structures this
   # module reads differ between them. Keep the closest build for anyone who wants to try it.
@@ -59,6 +67,10 @@ else
     cp -f "$_f" "$MODPATH/ko/fgetpriority.ko.try"
     break
   done
+  if [ -f /data/adb/fgetpriority/disable_zygisk ] && [ -d "$MODPATH/zygisk" ]; then
+    rm -rf "$MODPATH/zygisk.disabled" 2>/dev/null
+    mv "$MODPATH/zygisk" "$MODPATH/zygisk.disabled"
+  fi
   ui_print "! No ko for $(uname -r) (KMI ${KMI:-unknown}). ko/ has: $(ls "$MODPATH/ko" | tr '\n' ' ')"
   ui_print "! On non-GKI kernels with KernelPatch (APatch / SukiSU-Ultra), download fgetpriority.kpm"
   ui_print "!   from GitHub Actions (Build KPM) or build kpm/ (see kpm/README.md) and embed/load it in KPM tab."

@@ -61,10 +61,22 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
 #define BRANCH_TYPE_B_OR_BL	3
 
 #define FGP_AARCH64_NOP		0xd503201fU
+#define FGP_AARCH64_PACIASP	0xd503233fU
+#define FGP_AARCH64_PACIBSP	0xd503237fU
 #define FGP_AARCH64_BTI_C	0xd503245fU
+#define FGP_AARCH64_BTI_JC	0xd50324dfU
 #define FGP_AARCH64_BTI_MASK	0xffffff3fU
 #define FGP_AARCH64_BTI_VAL	0xd503241fU
 #define FGP_AARCH64_BR_X16	0xd61f0200U
+
+/* Valid ARMv8.5-A landing pads for indirect `br x16` (PSTATE.BTYPE = 0b01). */
+static inline bool fgp_arm64_is_bti_c_target(uint32_t insn)
+{
+	return insn == FGP_AARCH64_BTI_C ||
+	       insn == FGP_AARCH64_BTI_JC ||
+	       insn == FGP_AARCH64_PACIASP ||
+	       insn == FGP_AARCH64_PACIBSP;
+}
 
 #define FGP_VENEER_INSNS	6U
 #define FGP_VENEER_BYTES	(FGP_VENEER_INSNS * sizeof(uint32_t))

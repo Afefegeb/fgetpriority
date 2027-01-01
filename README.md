@@ -13,7 +13,7 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
   - Supports dynamic unlimited per-caller policy slots (`O(1)` lock-free 2D-compacted bitmap lookup) so every caller can use independent blacklist or whitelist rules with minimal memory overhead.
 - **Consistency & Safe Defaults**:
   - **SDK Sandbox Exact Host Attribution (`20000..29999`, enabled by default)**: maps SDK sandbox callers directly to their host app (`host_app = appId - 10000`), inheriting the host's exact profile slot / exemption while always allowing queries to the host itself.
-  - **Isolated Process Host Attribution (`90000..99999`, enabled by default)**: combines a multi-user-safe lock-free kernel host table (with `app_zygote` live-parent inheritance and fail-safe pass-through for unmapped callers) and a minimal `system_server`-only Zygisk bridge (`zygisk/arm64-v8a.so`) that passively inspects Zygote launch arguments before fork—zero hooks/Seccomp in target apps (immediate `DLCLOSE` on regular apps) and compatible even with strict Zygisk `Enforce DenyList`. Fresh installs or updates require a reboot (or soft reboot) to activate the `system_server` bridge. Create `/data/adb/fgetpriority/disable_zygisk` to disable the bridge if unused.
+  - **Isolated Process Host Attribution (`90000..99999`, enabled by default, zero-Zygisk on GKI)**: combines a multi-user-safe lock-free kernel host table (`app_zygote` live-parent inheritance + fail-safe pass-through for unmapped callers), a pure-kernel passive Zygote `AF_UNIX` socket sniffer (`security_socket_sendmsg` with `sock_sendmsg` fallback, 4-slot stateful `StreamParser`, 4-stage `inflight` safe unload), and a sleepable VMA + `cmdline` catch-up scan for already-running isolated services—requiring **zero Zygisk** and **no soft reboot** on GKI (the legacy `zygisk/` bridge is disabled by default on GKI so it never appears in Zygisk's loaded module list; create `/data/adb/fgetpriority/enable_zygisk` before installing if you ever need it on Kprobe fallback, while non-GKI/KPM installs keep it active automatically).
   - Cross-user (`userId !=`) filtering remains opt-in (off by default), and non-app targets stay visible.
   - Double-buffered shadow state with atomic `TX_BEGIN` / `TX_COMMIT` publishing avoids intermediate states during configuration updates.
 - **Low-Overhead Kernel Hooks**:
@@ -38,7 +38,7 @@ A lightweight ARM64 Linux kernel module (LKM) and KernelSU module for per-caller
 
 ## Usage
 
-1. Download the module ZIP from [Releases](https://github.com/Afefegeb/fgetpriority/releases), install in KernelSU / Magisk / APatch, and reboot (or soft-reboot on temporary root after loading the `.ko` so the `system_server` isolatedProcess bridge is activated).
+1. Download the module ZIP from [Releases](https://github.com/Afefegeb/fgetpriority/releases) and install in KernelSU / Magisk / APatch (reboot, or hot-install directly on temporary root—GKI pure-kernel `isolatedProcess` attribution activates immediately without Zygisk or soft reboot).
 2. Open the module WebUI.
 3. If you use **HMA-OSS**, tap **Read Local HMA-OSS** (or import your exported JSON) to automatically generate per-caller kernel profiles; otherwise select applications directly in **Apps & UIDs** and save.
 4. For **non-GKI KernelPatch (`.kpm`)** users, refer to [kpm/README.md](kpm/README.md).

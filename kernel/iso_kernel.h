@@ -63,6 +63,27 @@ static inline bool fgp_parse_u32_slice(const char *s, size_t len, u32 *out)
 	return true;
 }
 
+/*
+ * Match a standalone short "<argc>\n" split packet (2..5 bytes, argc in 3..512)
+ * when an unusual ROM flushes the argument count header in its own write() call.
+ */
+static inline bool fgp_zygote_argc_only_match(const char *buf, size_t len)
+{
+	u32 argc = 0;
+	size_t digits = 0;
+
+	if (!buf || len < 2U || len > 5U)
+		return false;
+	while (digits < len && digits < 3U && fgp_is_ascii_digit(buf[digits]))
+		digits++;
+	if (digits == 0U)
+		return false;
+	if (!((digits + 1U == len && buf[digits] == '\n') ||
+	      (digits + 2U == len && buf[digits] == '\r' && buf[digits + 1U] == '\n')))
+		return false;
+	return fgp_parse_u32_slice(buf, digits, &argc) && argc >= 3U && argc <= 512U;
+}
+
 static inline bool fgp_slice_starts_with(const char *s, size_t len,
 					 const char *prefix, size_t plen)
 {
@@ -742,11 +763,24 @@ static noinline void fgp_sniff_zygote_sendmsg(struct socket *sock, struct msghdr
 	/*
 	 * For non-continuation packets, apply the zero-alloc 24B stack prefix check
 	 * so lmkd/installd/vold/InputChannel traffic never allocates heap memory.
+	 * Also handle standalone short "<argc>\n" (2..5B) split headers zero-alloc.
 	 */
 	if (!active_stream) {
 		char head[24];
 		size_t hlen;
 
+		if (left >= 2U && left <= 5U) {
+			iter_copy = msg->msg_iter;
+			hlen = copy_from_iter(head, left, &iter_copy);
+			if (fgp_zygote_argc_only_match(head, hlen)) {
+				struct fgp_zstream_slot *slot;
+				spin_lock(&fgp_zstream_lock);
+				slot = fgp_zstream_get_or_alloc_locked(sk, now, peer_uid == 1053U);
+				(void)fgp_zstream_feed_slot(slot, head, hlen, false, emits);
+				spin_unlock(&fgp_zstream_lock);
+			}
+			return;
+		}
 		if (left < 32U)
 			return;
 		iter_copy = msg->msg_iter;

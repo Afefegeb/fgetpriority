@@ -13,7 +13,7 @@
   - 内核支持动态无上限去重策略槽位（二维压缩位图、`O(1)` 无锁查表），不同调用者可独立使用各自的黑/白名单规则且内存极省。
 - **一致性与安全默认项**：
   - **SDK 沙盒精准归属（`20000..29999`，默认开启）**：内核按 AOSP 固定偏移（`host_app = appId - 10000`）直接继承宿主应用对应的策略槽与免过滤状态，并始终放行对宿主自身的查询，避免主进程与沙盒反差。
-  - **隔离进程宿主归属（`90000..99999`，默认开启）**：内核维护支持多用户隔离的无锁宿主映射表（优先实时 `app_zygote` 父进程继承，未映射时安全直通不误杀），配合仅运行于 `system_server` 的极简 Zygisk 桥接（`zygisk/arm64-v8a.so`）在 fork 前旁听 Zygote 启动参数实现零竞态登记——普通 App 内无 Hook / 无 Seccomp 且立即 `DLCLOSE` 卸载，即使在 Zygisk「遵循排除列表（强制不注入）」模式下也可用。首次安装或更新后需重启（或软重启）以激活 `system_server` 桥接；如需停用桥接可创建 `/data/adb/fgetpriority/disable_zygisk`。
+  - **隔离进程宿主归属（`90000..99999`，默认开启，GKI 零 Zygisk）**：内核维护支持多用户隔离的无锁宿主映射表（优先实时 `app_zygote` 父进程继承，未映射时安全直通不误杀），GKI 下通过纯内核被动监听 Zygote `AF_UNIX` 通道（`security_socket_sendmsg` / `sock_sendmsg` 双保险 + 4 槽有状态 `StreamParser` + 4 阶段 `inflight` 安全热卸载）与异步 VMA + `cmdline` 存量补扫实现零竞态归属——**无需 Zygisk、热加载免软重启**，且 GKI 安装时默认关闭并移除 `zygisk/` 目录，不会出现在 Zygisk 已加载模块列表中（若在 Kprobe 回退等场景需要旧版 Zygisk 桥，可先创建 `/data/adb/fgetpriority/enable_zygisk` 后重刷；非 GKI/KPM 安装默认保留 Zygisk 桥兜底）。
   - 跨用户过滤（`userId !=`）默认关闭，按需在 WebUI 开启；非应用目标 UID 保持正常可见。
   - 双缓冲影子状态 + 原子事务提交（`TX_BEGIN` / `TX_COMMIT`），重载或保存配置期间不会产生临时全隐藏或半更新状态。
 - **低开销内核 Hook**：
@@ -38,7 +38,7 @@
 
 ## 使用方法
 
-1. 从 [Releases](https://github.com/Afefegeb/fgetpriority/releases) 下载模块压缩包，在 KernelSU / Magisk / APatch 中刷入并重启（临时 Root 热安装时，重载 `.ko` 后执行一次软重启即可激活 `system_server` 隔离进程桥接）。
+1. 从 [Releases](https://github.com/Afefegeb/fgetpriority/releases) 下载模块压缩包，在 KernelSU / Magisk / APatch 中刷入并重启（临时 Root 可直接热安装生效，GKI 纯内核隔离进程归属无需 Zygisk 也无需软重启）。
 2. 打开本模块 WebUI。
 3. 若配合 **HMA-OSS** 使用，点击 **「一键读取本机 HMA-OSS」**（或导入导出的 JSON 文件）即可自动生成分应用规则并生效；也可直接在「应用与 UID」页面手动勾选配置并保存。
 4. **non-GKI KernelPatch（`.kpm`）用户**请参阅 [kpm/README.md](kpm/README.md)。

@@ -252,6 +252,16 @@ static int fgp_patch_orig_stub(enum fgp_orig_stub_id id, uintptr_t stub_sym, uin
 	}
 
 	/* Long-range trampoline via x16 (BTI c compatible with BR x16) */
+	if (IS_ENABLED(CONFIG_ARM64_BTI_KERNEL)) {
+		uint32_t first_insn = 0;
+		if (copy_from_kernel_nofault(&first_insn, (void *)target_addr, sizeof(first_insn)) ||
+		    !fgp_arm64_is_bti_c_target(first_insn)) {
+			pr_warn("%s: refusing long-range BR x16 to non-BTI-c target 0x%lx (insn=0x%08x)\n",
+				__func__, target_addr, first_insn);
+			return -EOPNOTSUPP;
+		}
+	}
+
 	uint32_t insns[5];
 	fgp_arm64_emit_mov64(insns, 16U, (uint64_t)target_addr);
 	insns[4] = FGP_AARCH64_BR_X16;
@@ -491,6 +501,16 @@ static int fgp_veneer_install(uintptr_t anchor_addr, uintptr_t hook_addr, uintpt
 
 	if (fgp_veneer_slot_cnt >= FGP_MAX_VENEER_SLOTS)
 		return -ENOSPC;
+
+	if (IS_ENABLED(CONFIG_ARM64_BTI_KERNEL)) {
+		uint32_t first_insn = 0;
+		if (copy_from_kernel_nofault(&first_insn, (void *)hook_addr, sizeof(first_insn)) ||
+		    !fgp_arm64_is_bti_c_target(first_insn)) {
+			pr_warn("%s: refusing veneer BR x16 to non-BTI-c hook 0x%lx (insn=0x%08x)\n",
+				__func__, hook_addr, first_insn);
+			return -EOPNOTSUPP;
+		}
+	}
 
 	if (fgp_init_veneer_ctx(&ctx, anchor_addr) != 0) {
 		pr_info("%s: invalid kernel text bounds\n", __func__);
