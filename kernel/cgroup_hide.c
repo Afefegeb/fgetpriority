@@ -446,8 +446,12 @@ static int fgp_cg_lookup_post(struct ksh_lookup_ctx *ctx)
 			return KSH_ACT_CONTINUE;
 		if (fgp_cgroup_caller_fast_skip())
 			return KSH_ACT_CONTINUE;
-		if (!fgp_cgroup_dentry_extract_uid(ctx->path->dentry, &uid))
-			return KSH_ACT_CONTINUE;
+		if (!fgp_cgroup_dentry_extract_uid(ctx->path->dentry, &uid)) {
+			/* Catch traversal probes like /sys/fs/cgroup/uid_<n>/.. */
+			if (IS_ERR_OR_NULL(ctx->name) || !ctx->name->name ||
+			    !fgp_cgroup_err_extract_uid(ctx->dfd, ctx->name->name, &uid))
+				return KSH_ACT_CONTINUE;
+		}
 	} else {
 		if (!fgp_is_cgroup_leak_err(ctx->orig_ret))
 			return KSH_ACT_CONTINUE;
@@ -481,8 +485,12 @@ static int fgp_cg_filp_open_post(struct ksh_filp_open_ctx *ctx)
 			return KSH_ACT_CONTINUE;
 		if (fgp_cgroup_caller_fast_skip())
 			return KSH_ACT_CONTINUE;
-		if (!fgp_cgroup_dentry_extract_uid(ctx->filp->f_path.dentry, &uid))
-			return KSH_ACT_CONTINUE;
+		if (!fgp_cgroup_dentry_extract_uid(ctx->filp->f_path.dentry, &uid)) {
+			/* Catch traversal probes like /sys/fs/cgroup/uid_<n>/.. */
+			if (IS_ERR_OR_NULL(ctx->pathname) || !ctx->pathname->name ||
+			    !fgp_cgroup_err_extract_uid(ctx->dfd, ctx->pathname->name, &uid))
+				return KSH_ACT_CONTINUE;
+		}
 	} else {
 		if (!fgp_is_cgroup_leak_err((int)PTR_ERR(ctx->filp)))
 			return KSH_ACT_CONTINUE;
@@ -536,8 +544,12 @@ static int fgp_cg_user_path_post(struct ksh_user_path_ctx *ctx)
 			return KSH_ACT_CONTINUE;
 		if (fgp_cgroup_caller_fast_skip())
 			return KSH_ACT_CONTINUE;
-		if (!fgp_cgroup_dentry_extract_uid(ctx->path->dentry, &uid))
-			return KSH_ACT_CONTINUE;
+		if (!fgp_cgroup_dentry_extract_uid(ctx->path->dentry, &uid)) {
+			/* Catch traversal probes like /sys/fs/cgroup/uid_<n>/.. */
+			if (!ctx->upath ||
+			    !fgp_cgroup_err_extract_uid_user(ctx->dfd, ctx->upath, &uid))
+				return KSH_ACT_CONTINUE;
+		}
 	} else {
 		if (!fgp_is_cgroup_leak_err(ctx->orig_ret))
 			return KSH_ACT_CONTINUE;
