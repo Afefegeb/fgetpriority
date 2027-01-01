@@ -8,7 +8,7 @@
  *      splits up to 8192B/write, zero kmalloc for non-Zygote sockets).
  *   2. Sleepable workqueue catch-up scan triggered on ss_tgid registration and
  *      pkg_map commit (VMA d_parent walk covering /data/app + preinstalled
- *      /(priv-)?app + /data/user* paths, plus get_cmdline() fallback for
+ *      /(priv-)?app + /data/user(_de) paths, plus get_cmdline() fallback for
  *      preinstalled system/product APKs with non-pkg directory names).
  *
  * Works seamlessly alongside the optional Zygisk system_server bridge.
@@ -477,7 +477,7 @@ static u32 fgp_extract_host_from_dentry(struct dentry *dentry)
 			   fgp_qstr_eq(qp_name, qp_len, "data", 4U) ||
 			   fgp_qstr_eq(qg_name, qg_len, "user", 4U) ||
 			   fgp_qstr_eq(qg_name, qg_len, "user_de", 7U)) {
-			/* 3. Preinstalled /(priv-)?app/<pkg>/ or /data/user*/<uid>/<pkg>/ */
+			/* 3. Preinstalled /(priv-)?app/<pkg>/ or /data/user(_de)/<uid>/<pkg>/ */
 			pkg_len = nlen;
 		}
 
