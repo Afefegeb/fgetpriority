@@ -1,3 +1,38 @@
+## v0.3.0 (versionCode 16)
+
+### 中文说明
+> **升级提示**：本次更新引入并升级了共享内核底座（`KShunt v1.3.0`）。由于**软重启不会卸载已加载到内存中的内核模块**，更新后请执行**完整重启（硬重启）**以激活全部新特性（临时 Root 用户若此前加载过旧版底座，也可先依次 `rmmod fgetpriority fuseveil kshunt` 再重新加载）。
+
+- **新增 `/sys/fs/cgroup/uid_<n>` 目录隐藏（GKI 默认开启）**：
+  - 直接复用现有按调用者 UID 策略表（含 HMA-OSS 独立槽位、隔离进程与 SDK 沙盒宿主归属），覆盖 `ls` / `stat` / `access` / `open` / `openat`；
+  - 封堵 `-EACCES`/`-EPERM`/`-ENOTDIR`/`-EISDIR`/`-EEXIST`/`-ELOOP` vs `-ENOENT` 存在性侧信道与 `/sys/fs/cgroup/uid_<n>/..` 穿越探测，非 cgroupfs 约 `1 ns` 放行。
+- **新增无侵入 `/data` 父目录元数据对齐与内部包目录 Native 隐藏（GKI 默认开启）**：
+  - **父目录元数据对齐（`st_nlink` / `st_size` / `st_blocks`）**：精确覆盖 `/data/app`（全机共享、多用户/工作资料下不误触发跨用户扣减）、`/data/user/<n>`（`/data/data`）与 `/data/user_de/<n>`；内置 `fgpctl` 扫描 `/data/app` 与 `fgp_sync` 实时监听，按包名精确计数（`sharedUserId` 双包不漏扣）并按文件系统块大小与 512B 扇区无下溢等比缩放；
+  - **内部包目录 Native 存在性隐藏**：覆盖 `/data/app`、`/data/data/<pkg>`、`/data/user/<n>/<pkg>`、`/data/user_de/<n>/<pkg>` 与 `/data/misc/profiles/{cur/<n>,ref}`，将隐藏包目录访问与 `-EACCES`/`-EPERM`/`..` 穿越探测统一洗为 `-ENOENT`（`profiles/*` 不做易失真的 `st_nlink` 扣减）；
+  - **零侵入安全保证**：绝不修改任何内核 `inode->i_op` / `sb->s_op`、不长期持有 `igrab()`/`dget()`，100% 保持热 `rmmod` 且与 SuSFS 零冲突。
+- **WebUI / CLI 独立开关与动态 `0↔1` VFS 生命周期**：
+  - WebUI 新增独立的「隐藏 cgroup UID 目录」与「隐藏 `/data` 包目录与父目录元数据对齐」开关（保留模块参数 `enable_cgroup` / `enable_data`），关闭时自动摘除内核 VFS 链实现零 VFS 开销，重新开启免重载即时生效；
+  - `fgpctl status` 与 WebUI 状态栏新增 `cgroup` / `/data` 激活状态与实时拦截计数显示。
+- **底层换座：接入共享内核钩子底座 [KShunt](https://github.com/Afefegeb/KShunt) `v1.3.0`（单包内置、零额外安装）**：
+  - 将 `fgetpriority` 历代沉淀的 ARM64 原子分支热补丁、32 槽 BTI 安全 Veneer 池（`> ±128MB` 突破）、6 钩子共享 VFS 链与纯内核 `isolatedProcess` 归属抽离为独立开源底座 **[KShunt](https://github.com/Afefegeb/KShunt)**（已通过 8 路 GKI 5.10–6.18 真实内核 QEMU 验证，全链路 `noinline __nocfi` 加固 Linux 6.1+ kCFI）；
+  - **单包内置免折腾**：`kshunt.ko` 已随本模块打包，无需额外刷入第三方底座；多模块并存时开机通过 `flock` 串行加载并自动优选最高版本 `kshunt.ko`（含 `.boot_guard` 防循环重启熔断），支持与姊妹项目 **[FuseVeil](https://github.com/Afefegeb/FuseVeil)**（`/sdcard` 与外置卷存储隐身）共享单份底座、零 VFS 钩子冲突、任意顺序 0 ms 热重载，并可与 **HMA-OSS** 无缝组合使用。
+
+### English
+> **Upgrade Note**: This release upgrades the kernel hook foundation to **[KShunt](https://github.com/Afefegeb/KShunt) `v1.3.0`**. Because a **soft reboot does not unload kernel modules already in RAM**, please perform a **full reboot (hard reboot)** after updating to activate all new features (temporary-root users upgrading over an older in-RAM hub may alternatively `rmmod fgetpriority fuseveil kshunt` before reloading).
+
+- **New: `/sys/fs/cgroup/uid_<n>` Directory Hiding (Enabled by Default on GKI)**:
+  - Reuses the active per-caller UID policy (HMA-OSS slots, isolated & SDK sandbox host attribution) across `ls`, `stat`, `access`, `open`, and `openat` with a ~1 ns superblock-magic fast path;
+  - Closes `-EACCES`/`-EPERM`/`-ENOTDIR`/`-EISDIR`/`-EEXIST`/`-ELOOP` vs `-ENOENT` existence oracles as well as `/sys/fs/cgroup/uid_<n>/..` traversal and relative-path probes.
+- **New: Non-Invasive `/data` Parent Metadata Alignment & Internal Package Hiding (Enabled by Default on GKI)**:
+  - **Parent directory metadata alignment (`st_nlink` / `st_size` / `st_blocks`)**: Covers `/data/app` (user-shared, multi-user/work-profile safe), `/data/user/<n>` (`/data/data`), and `/data/user_de/<n>` with freestanding `fgpctl` `/data/app` scanning, live `/data/app` `inotify` refresh in `fgp_sync`, exact per-package counting (`sharedUserId` dual-package accurate), and underflow-safe block/512B-sector proportional scaling;
+  - **Internal package existence hiding**: Masks native probes (`-EACCES`/`-EPERM`/`..` traversal -> `-ENOENT`) across `/data/app`, `/data/data/<pkg>`, `/data/user/<n>/<pkg>`, `/data/user_de/<n>/<pkg>`, and `/data/misc/profiles/{cur/<n>,ref}` (without over-decrementing `st_nlink` on `profiles/*`);
+  - **Zero-intrusion guarantee**: Never mutates `inode->i_op` / `sb->s_op`, never holds `igrab()`/`dget()`, remains 100% hot-`rmmod` and SuSFS-safe.
+- **WebUI / CLI Toggles & Dynamic `0↔1` VFS Lifecycle**:
+  - Adds independent `hide_cgroup` and `hide_data` toggles in WebUI (plus `enable_cgroup` / `enable_data` load-time params) with live 0↔1 VFS attach/detach (zero VFS overhead when disabled, no module reload required), plus live `cgroup` & `/data` active/hit counters in `fgpctl status` and the WebUI status bar.
+- **Foundation Upgrade: Powered by Shared Kernel Hook Hub [KShunt](https://github.com/Afefegeb/KShunt) `v1.3.0` (Bundled Single-ZIP, Zero Extra Installs)**:
+  - Extracts `fgetpriority`'s ARM64 atomic branch patching, 32-slot BTI-safe veneer pool (`> ±128MB` support), 6-hook shared VFS chain, and pure-kernel `isolatedProcess` attribution into the open-source **[KShunt](https://github.com/Afefegeb/KShunt)** hub (verified across 8 GKI `5.10–6.18` QEMU kernels with `noinline __nocfi` hardening for Linux 6.1+ kCFI);
+  - **Bundled with zero extra setup**: `kshunt.ko` ships inside the release ZIP (`kshunt_boot.sh` serializes loading via `flock`, auto-selects the highest version across installed modules, and guards against bootloops with `.boot_guard`). Runs conflict-free with our companion module **[FuseVeil](https://github.com/Afefegeb/FuseVeil)** (`/sdcard` & external storage hiding) sharing a single `kshunt.ko` instance with independent 0 ms hot-reloads alongside **HMA-OSS**.
+
 ## v0.2.0 (versionCode 15)
 
 ### 中文说明

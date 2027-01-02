@@ -1,7 +1,7 @@
 id=fgetpriority
 name=fgetpriority
-version=v0.2.0
-versionCode=15
+version=v0.3.0
+versionCode=16
 author=xx, frknkrc44, Afefegeb
-description=Kernel module to hide getpriority/ioprio UID probes with anti-detection UID policies and WebUI.
+description=Kernel module (KShunt) to hide getpriority/ioprio, cgroup UID & /data metadata/package probes with HMA-OSS auto-sync and WebUI.
 updateJson=https://raw.githubusercontent.com/Afefegeb/fgetpriority/master/update.json
