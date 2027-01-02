@@ -380,7 +380,7 @@ static noinline bool fgp_cgroup_err_extract_uid_user(int dfd, const char __user 
 	if (!upath)
 		return false;
 
-	n = strncpy_from_user(ubuf, upath, sizeof(ubuf));
+	n = ksh_strncpy_from_user_nofault(ubuf, upath, (long)sizeof(ubuf));
 	if (n <= 0)
 		return false;
 
@@ -394,7 +394,7 @@ static noinline bool fgp_cgroup_err_extract_uid_user(int dfd, const char __user 
 
 		if (!kbuf)
 			return false;
-		n = strncpy_from_user(kbuf, upath, PATH_MAX);
+		n = ksh_strncpy_from_user_nofault(kbuf, upath, (long)PATH_MAX);
 		if (n > 0 && n < PATH_MAX)
 			found = fgp_cgroup_err_extract_uid(dfd, kbuf, uid_out);
 		kfree(kbuf);

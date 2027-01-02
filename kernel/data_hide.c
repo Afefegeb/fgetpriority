@@ -745,7 +745,7 @@ static noinline bool fgp_data_err_extract_pkg_user(int dfd, const char __user *u
 	if (!upath)
 		return false;
 
-	n = strncpy_from_user(ubuf, upath, sizeof(ubuf));
+	n = ksh_strncpy_from_user_nofault(ubuf, upath, (long)sizeof(ubuf));
 	if (n <= 0)
 		return false;
 
@@ -758,7 +758,7 @@ static noinline bool fgp_data_err_extract_pkg_user(int dfd, const char __user *u
 
 		if (!kbuf)
 			return false;
-		n = strncpy_from_user(kbuf, upath, PATH_MAX);
+		n = ksh_strncpy_from_user_nofault(kbuf, upath, (long)PATH_MAX);
 		if (n > 0 && n < PATH_MAX)
 			found = fgp_data_err_extract_pkg(dfd, kbuf, pkg_hash_out, dir_user_out);
 		kfree(kbuf);
@@ -1074,10 +1074,124 @@ static int fgp_vfs_user_path_post(struct ksh_user_path_ctx *ctx)
 	return KSH_ACT_CONTINUE;
 }
 
+/*
+ * Shared KShunt v2.0 (ABI v4) dynamic chain post-only callback for
+ * `do_sys_openat2` and `do_sys_open` (coexists with FuseVeil at priority=10).
+ * Closes -EACCES / -EPERM / ... vs -ENOENT open() error oracles even on
+ * ThinLTO kernels where do_filp_open() is inlined into do_sys_openat2().
+ * Strictly post-only (pre == NULL -> f->priv == NULL), zero blocking-open hang.
+ */
+static void fgp_chain_sys_open_post(struct ksh_fargs *f)
+{
+	long ret;
+	int dfd;
+	const char __user *upath;
+
+	if (!f)
+		return;
+	ret = (long)f->ret;
+	if (likely(ret >= 0))
+		return;
+	if (!fgp_is_cgroup_leak_err((int)ret))
+		return;
+
+	dfd = (int)f->args[0];
+	upath = (const char __user *)f->args[1];
+	if (!upath)
+		return;
+
+	if (READ_ONCE(fgp_cgroup_vfs_active) && !fgp_cgroup_caller_fast_skip()) {
+		u32 uid = 0U;
+
+		if (fgp_cgroup_err_extract_uid_user(dfd, upath, &uid) &&
+		    getpriority_should_swap(KUIDT_INIT(uid))) {
+			fgp_cgroup_record_hit();
+			f->ret = (u64)(long)(-ENOENT);
+			f->stop_chain = 1;
+			return;
+		}
+	}
+
+	if (READ_ONCE(fgp_data_vfs_active) && !fgp_data_caller_fast_skip()) {
+		u64 pkg_hash = 0ULL;
+		u32 dir_user = 0U;
+
+		if (fgp_data_err_extract_pkg_user(dfd, upath, &pkg_hash, &dir_user) &&
+		    fgp_data_should_hide_pkg(pkg_hash, dir_user)) {
+			fgp_data_record_hit();
+			f->ret = (u64)(long)(-ENOENT);
+			f->stop_chain = 1;
+			return;
+		}
+	}
+}
+
 static DEFINE_MUTEX(fgp_vfs_state_lock);
 static void *fgp_vfs_handle = NULL;
+static void *fgp_chain_openat2_handle = NULL;
+static void *fgp_chain_open_handle = NULL;
 static bool fgp_vfs_exiting = false;
 static bool fgp_vfs_armed_data = false;
+
+static void fgp_vfs_detach_open_chains_locked(void)
+{
+	if (fgp_chain_openat2_handle) {
+		ksh_api_chain_unregister(fgp_ksh_api, fgp_chain_openat2_handle);
+		fgp_chain_openat2_handle = NULL;
+	}
+	if (fgp_chain_open_handle) {
+		ksh_api_chain_unregister(fgp_ksh_api, fgp_chain_open_handle);
+		fgp_chain_open_handle = NULL;
+	}
+}
+
+static void fgp_vfs_attach_open_chains_locked(void)
+{
+	unsigned int newly_armed = 0U;
+
+	if (!fgp_ksh_api || fgp_ksh_api->abi_ver < 4U)
+		return;
+
+	if (!fgp_chain_openat2_handle) {
+		struct ksh_chain_ops cops = {
+			.plugin_name = "fgetpriority",
+			.sym_names   = { "do_sys_openat2", NULL },
+			.priority    = 20,
+			.flags       = 0U,
+			.pre         = NULL,
+			.post        = fgp_chain_sys_open_post,
+			.cleanup     = NULL,
+		};
+		int ret = ksh_api_chain_register(fgp_ksh_api, &cops, sizeof(cops),
+						 &fgp_chain_openat2_handle);
+		if (ret == 0)
+			newly_armed++;
+		else if (ret != -ENOENT && ret != -EOPNOTSUPP)
+			pr_warn("vfs_hide: chain_register(do_sys_openat2) failed: %d\n", ret);
+	}
+
+	if (!fgp_chain_open_handle) {
+		struct ksh_chain_ops cops = {
+			.plugin_name = "fgetpriority",
+			.sym_names   = { "do_sys_open", NULL },
+			.priority    = 20,
+			.flags       = 0U,
+			.pre         = NULL,
+			.post        = fgp_chain_sys_open_post,
+			.cleanup     = NULL,
+		};
+		int ret = ksh_api_chain_register(fgp_ksh_api, &cops, sizeof(cops),
+						 &fgp_chain_open_handle);
+		if (ret == 0)
+			newly_armed++;
+		else if (ret != -ENOENT && ret != -EOPNOTSUPP)
+			pr_warn("vfs_hide: chain_register(do_sys_open) failed: %d\n", ret);
+	}
+
+	if (newly_armed > 0U)
+		pr_info("vfs_hide: armed %u shared do_sys_open* error-oracle chain(s) via KShunt v2 (priority=20)\n",
+			newly_armed);
+}
 
 static int fgp_vfs_register_best_abi(const struct ksh_vfs_ops *ops,
 				     bool want_getattr,
@@ -1150,8 +1264,12 @@ static void fgp_vfs_reconcile(void)
 		WRITE_ONCE(fgp_cgroup_vfs_active, false);
 		WRITE_ONCE(fgp_data_vfs_active, false);
 		ksh_api_vfs_unregister(fgp_ksh_api, h);
-		if (!want_any)
+		if (!want_any) {
+			fgp_vfs_detach_open_chains_locked();
 			pr_info("vfs_hide: disarmed from KShunt VFS chain\n");
+		}
+	} else if (!want_any) {
+		fgp_vfs_detach_open_chains_locked();
 	}
 
 	if (want_any && !fgp_vfs_handle) {
@@ -1173,6 +1291,7 @@ static void fgp_vfs_reconcile(void)
 			fgp_vfs_armed_data = want_data;
 			WRITE_ONCE(fgp_cgroup_vfs_active, want_cg);
 			WRITE_ONCE(fgp_data_vfs_active, want_data);
+			fgp_vfs_attach_open_chains_locked();
 			pr_info("vfs_hide: armed via KShunt VFS chain (priority=20, hooks=%u, cgroup=%u, data=%u, data_dev=%u)\n",
 				hooks, want_cg ? 1U : 0U, want_data ? 1U : 0U,
 				READ_ONCE(fgp_data_dev_valid) ? 1U : 0U);
@@ -1186,6 +1305,7 @@ static void fgp_vfs_reconcile(void)
 	} else if (want_any && fgp_vfs_handle) {
 		WRITE_ONCE(fgp_cgroup_vfs_active, want_cg);
 		WRITE_ONCE(fgp_data_vfs_active, want_data);
+		fgp_vfs_attach_open_chains_locked();
 	}
 
 	mutex_unlock(&fgp_vfs_state_lock);
@@ -1214,6 +1334,7 @@ static void fgp_vfs_hide_exit(void)
 {
 	mutex_lock(&fgp_vfs_state_lock);
 	WRITE_ONCE(fgp_vfs_exiting, true);
+	fgp_vfs_detach_open_chains_locked();
 	if (fgp_vfs_handle) {
 		void *h = fgp_vfs_handle;
 

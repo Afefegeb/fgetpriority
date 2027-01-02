@@ -20,7 +20,7 @@
   - 双缓冲影子状态 + 原子事务提交（`TX_BEGIN` / `TX_COMMIT`），重载或保存配置期间不会产生临时全隐藏或半更新状态。
 - **KShunt 共享 Hook 引擎与低开销内核钩子**：
   - **随包内置 [KShunt](https://github.com/Afefegeb/KShunt) 底座（`kshunt.ko`）**：无需额外刷入第三方底座 zip，启动脚本 `kshunt_boot.sh` 通过全局 `flock` 串行加载并自动在已装模块间优选最高版本 `kshunt.ko`（内置 `.boot_guard` 防循环重启熔断）；`fgetpriority.ko` 在运行时通过 `kallsyms` 无链接绑定（零 `CONFIG_MODVERSIONS` 跨模块符号依赖、全 `__nocfi` 兼容 kCFI）。
-  - **Raw 分支热补丁 + 共享 32 槽 Veneer 与 BTI 返回中继（首选）**：仅原地改写 4 个优先级系统调用内的单条 4 字节 `bl find_user` 指令；超出 `±128MB` 时自动经由 KShunt 在核心 `[_stext, _etext)` 死区对齐填充内维护的 32B 纯指令跳板 + BTI 安全返回中继完成零异常跳转与 4 阶段安全热卸载。
+  - **Raw 分支热补丁 + 共享 64 槽 Veneer 与 BTI 返回中继（首选）**：仅原地改写 4 个优先级系统调用内的单条 4 字节 `bl find_user` 指令；超出 `±128MB` 时自动经由 KShunt 在核心 `[_stext, _etext)` 死区对齐填充内维护的 32B 纯指令跳板 + BTI 安全返回中继完成零异常跳转与 4 阶段安全热卸载。
   - **Kprobe 自动兜底**：若未加载 `kshunt.ko` 或 Raw 补丁不可用，自动降级为独立限定优先级系统调用（含原生 64 位与 32 位 compat）的 `find_user` kprobe（回退时 WebUI 状态栏会显示可点击的警示图标说明）。
 - **HMA-OSS 规则同步与自动监听**：
   - 内置原生 `fgp_sync` 编译器与零轮询 `inotify` 事件监听，当本机 [HMA-OSS](https://github.com/frknkrc44/HMA-OSS) 配置（`config.json` / `preset_cache_v2.json`）或已安装应用 UID（`/data/system/packages.list`）变化时自动同步内核规则，同时完整保留用户手动开关与全局叠加隐藏项（可在 WebUI 随时开关）。
@@ -52,7 +52,7 @@
 
 ## 生态与姊妹项目
 
-- **[KShunt](https://github.com/Afefegeb/KShunt)** — 共享 ARM64 GKI 2.0 内核钩子底座（以 `core/` 子模块集成并自动随发行版单包分发），提供全局 32 槽 BTI 安全 Veneer 池、4 槽优先级 RCU VFS 链复用、纯内核 `isolatedProcess` 归属服务与串行化版本优选加载器。
+- **[KShunt](https://github.com/Afefegeb/KShunt)** — 共享 ARM64 GKI 2.0 内核钩子底座（以 `core/` 子模块集成并自动随发行版单包分发），提供全局 64 槽 BTI 安全 Veneer 池、动态扩容 6 钩子 RCU VFS 链 + 通用动态符号链、纯内核 `isolatedProcess` 归属服务与串行化版本优选加载器。
 - **[FuseVeil](https://github.com/Afefegeb/FuseVeil)** — 姊妹内核级 VFS/FUSE 共享存储可见性模块（面向 Android 12+ GKI `5.10 – 6.18`），支持 `/sdcard` 自定义目录（如 `MT2`、嵌套路径 `Download/private`）与外置卷 `XXXX-XXXX` 的按 UID 隐藏、Unicode 12.1 零宽/可忽略字符（`Android/data` 与 `Android/obb`）防绕过及目录变更语义一致化。
   - 无论单装还是双装，`fgetpriority` 与 `FuseVeil` 行为完全一致；双装时在运行期共享同一份 `kshunt.ko`，零 VFS 钩子冲突、零重复 Patch、支持任意顺序独立热重载/卸载，并可与 **HMA-OSS** 无缝组合使用。
 
