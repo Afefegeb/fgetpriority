@@ -1510,6 +1510,9 @@ static int do_sync_once(const std::string &trigger, bool early, bool force) {
     }
 
     if (!force && had_conf && !cfg.hma_auto_sync) {
+        if ((trigger == "data_app" || trigger == "packages") && access(kPkgList, R_OK) == 0) {
+            (void)run_fgpctl_iso("sync-pkgs", kPkgList);
+        }
         return 0;
     }
 

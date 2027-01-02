@@ -155,6 +155,7 @@
 
 #define FGP_PKG_F_DATA_APP           (1U << 0)
 #define FGP_PKG_F_USER_DATA          (1U << 1)
+#define FGP_DIR_USER_SHARED          0xFFFFFFFFU
 
 /* FGP_OP_GET_STATUS queries (pure read-only on active state + explicit x3 slot) */
 #define FGP_STAT_PACKED          0x0000U /* Packed status word in low 32 bits of x2 */
@@ -406,10 +407,13 @@ static inline u32 fgp_pkg_lookup_name(const char *name, size_t len)
 /* Cgroup & /data VFS hiding runtime state & hit counters */
 static bool fgp_cgroup_vfs_active = false;
 static bool fgp_data_vfs_active = false;
+static bool fgp_data_dev_valid = false;
 #if defined(__KERNEL__) && defined(MODULE)
 static void fgp_schedule_vfs_sync(void);
+static void fgp_data_resolve_dev(void);
 #else
 static inline void fgp_schedule_vfs_sync(void) {}
+static inline void fgp_data_resolve_dev(void) {}
 #endif
 #ifdef __KERNEL__
 static atomic64_t fgp_cgroup_hide_hits = ATOMIC64_INIT(0);
@@ -530,6 +534,8 @@ static void fgp_pkg_push_worker(struct work_struct *work)
 	u32 cnt = 0U, i;
 
 	(void)work;
+	if (!READ_ONCE(fgp_data_dev_valid))
+		fgp_data_resolve_dev();
 	if (!fgp_ksh_api || !fgp_pkg_tables)
 		return;
 
@@ -1173,7 +1179,7 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			res = (hits > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (u32)hits;
 			ok = true;
 		} else if (arg == FGP_STAT_DATA_ACTIVE) {
-			res = READ_ONCE(fgp_data_vfs_active) ? 1U : 0U;
+			res = (READ_ONCE(fgp_data_vfs_active) && READ_ONCE(fgp_data_dev_valid)) ? 1U : 0U;
 			ok = true;
 		} else if (arg >= FGP_STAT_HIDE_BASE && arg < FGP_STAT_HIDE_BASE + APPID_COUNT) {
 			if (slot <= act->num_slots) {
@@ -1692,7 +1698,12 @@ static inline u32 fgp_data_count_hidden_pkgs(u16 req_pkg_flag, u32 dir_user_id)
 	if (!uid_valid(cuid))
 		return 0U;
 	c_uid = uid_to_userid(cval);
-	if (c_uid > MAX_ANDROID_USER_ID || dir_user_id > MAX_ANDROID_USER_ID)
+	if (c_uid > MAX_ANDROID_USER_ID)
+		return 0U;
+	/* Shared global dirs (e.g. /data/app) never apply hide_cross_user */
+	if (dir_user_id == FGP_DIR_USER_SHARED || req_pkg_flag == FGP_PKG_F_DATA_APP)
+		dir_user_id = c_uid;
+	if (dir_user_id > MAX_ANDROID_USER_ID)
 		return 0U;
 	c_app = cval - c_uid * AID_USER_OFFSET;
 

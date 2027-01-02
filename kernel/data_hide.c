@@ -50,8 +50,9 @@ static inline u64 fgp_div64_u64(u64 dividend, u64 divisor)
 
 enum fgp_data_dir_kind {
 	FGP_DATA_DIR_NONE = 0,
-	FGP_DATA_DIR_APP,       /* /data/app (FGP_PKG_F_DATA_APP) */
-	FGP_DATA_DIR_USER_DATA, /* /data/data, /data/user/<n>, /data/user_de/<n>, /data/misc/profiles/{cur/<n>,ref} */
+	FGP_DATA_DIR_APP,          /* /data/app (FGP_PKG_F_DATA_APP; global across users) */
+	FGP_DATA_DIR_USER_DATA,    /* /data/data, /data/user/<n>, /data/user_de/<n> (1:1 with packages.list) */
+	FGP_DATA_DIR_PROFILES,     /* /data/misc/profiles/{cur/<n>,ref,ref/<n>} (pkg hide & .. only, no stat nlink scale) */
 };
 
 /* Pure C helper: parse decimal Android userId (0..2000) */
@@ -143,8 +144,11 @@ static inline enum fgp_data_dir_kind fgp_classify_data_parent_segs(
 	}
 
 	if (depth == 1U) {
-		if (fgp_seg_eq(&segs[0], "app", 3U))
+		if (fgp_seg_eq(&segs[0], "app", 3U)) {
+			if (dir_user_out)
+				*dir_user_out = FGP_DIR_USER_SHARED;
 			return FGP_DATA_DIR_APP;
+		}
 		if (fgp_seg_eq(&segs[0], "data", 4U))
 			return FGP_DATA_DIR_USER_DATA;
 		return FGP_DATA_DIR_NONE;
@@ -163,8 +167,11 @@ static inline enum fgp_data_dir_kind fgp_classify_data_parent_segs(
 	if (depth == 3U) {
 		if (fgp_seg_eq(&segs[0], "misc", 4U) &&
 		    fgp_seg_eq(&segs[1], "profiles", 8U) &&
-		    fgp_seg_eq(&segs[2], "ref", 3U))
-			return FGP_DATA_DIR_USER_DATA;
+		    fgp_seg_eq(&segs[2], "ref", 3U)) {
+			if (dir_user_out)
+				*dir_user_out = FGP_DIR_USER_SHARED;
+			return FGP_DATA_DIR_PROFILES;
+		}
 		return FGP_DATA_DIR_NONE;
 	}
 
@@ -175,7 +182,7 @@ static inline enum fgp_data_dir_kind fgp_classify_data_parent_segs(
 		    fgp_parse_user_digits(segs[3].s, segs[3].len, &u)) {
 			if (dir_user_out)
 				*dir_user_out = u;
-			return FGP_DATA_DIR_USER_DATA;
+			return FGP_DATA_DIR_PROFILES;
 		}
 	}
 
@@ -229,20 +236,20 @@ static inline bool fgp_match_data_pkg_step(const struct fgp_path_seg *segs,
 		return false;
 	}
 
-	/* /data/app/<pkg>-<rand> (Android 10 legacy one-level) */
+	/* /data/app/<pkg>-<rand> (Android 10 legacy one-level; shared across all users) */
 	if (depth == 1U && fgp_seg_eq(&segs[0], "app", 3U)) {
 		if (fgp_extract_data_app_pkg(seg, len, pkg_out, pkg_len_out)) {
-			*dir_user_out = 0U;
+			*dir_user_out = FGP_DIR_USER_SHARED;
 			return true;
 		}
 		return false;
 	}
 
-	/* /data/app/~~<rand>/<pkg>-<rand> (Android 11+ two-level) */
+	/* /data/app/~~<rand>/<pkg>-<rand> (Android 11+ two-level; shared across all users) */
 	if (depth == 2U && fgp_seg_eq(&segs[0], "app", 3U) &&
 	    segs[1].len >= 3U && segs[1].s[0] == '~' && segs[1].s[1] == '~') {
 		if (fgp_extract_data_app_pkg(seg, len, pkg_out, pkg_len_out)) {
-			*dir_user_out = 0U;
+			*dir_user_out = FGP_DIR_USER_SHARED;
 			return true;
 		}
 		return false;
@@ -261,7 +268,7 @@ static inline bool fgp_match_data_pkg_step(const struct fgp_path_seg *segs,
 		return false;
 	}
 
-	/* /data/misc/profiles/ref/<pkg> */
+	/* /data/misc/profiles/ref/<pkg> (shared across users) */
 	if (depth == 3U &&
 	    fgp_seg_eq(&segs[0], "misc", 4U) &&
 	    fgp_seg_eq(&segs[1], "profiles", 8U) &&
@@ -269,7 +276,7 @@ static inline bool fgp_match_data_pkg_step(const struct fgp_path_seg *segs,
 		if (fgp_is_pkg_token(seg, len)) {
 			*pkg_out = seg;
 			*pkg_len_out = len;
-			*dir_user_out = 0U;
+			*dir_user_out = FGP_DIR_USER_SHARED;
 			return true;
 		}
 		return false;
@@ -477,21 +484,24 @@ static inline bool fgp_data_scale_stat_fields(u32 *nlink_io, s64 *size_io,
 #if defined(__KERNEL__) && defined(MODULE)
 
 static dev_t fgp_data_dev = 0;
-static bool fgp_data_dev_valid = false;
 
 static void fgp_data_resolve_dev(void)
 {
 	struct path p;
+	int err;
 
 	if (READ_ONCE(fgp_data_dev_valid))
 		return;
-	if (kern_path("/data", LOOKUP_FOLLOW, &p) == 0) {
+	err = kern_path("/data", LOOKUP_FOLLOW, &p);
+	if (err == 0) {
 		if (p.dentry && p.dentry->d_sb) {
 			WRITE_ONCE(fgp_data_dev, p.dentry->d_sb->s_dev);
 			smp_wmb();
 			WRITE_ONCE(fgp_data_dev_valid, true);
 		}
 		path_put(&p);
+	} else {
+		pr_warn("data_hide: kern_path(/data) failed (%d); will retry on next pkg_map sync\n", err);
 	}
 }
 
@@ -649,7 +659,11 @@ static __always_inline bool fgp_data_should_hide_pkg(u64 pkg_hash, u32 dir_user_
 {
 	u32 appid;
 
-	if (pkg_hash == 0ULL || dir_user_id > MAX_ANDROID_USER_ID)
+	if (pkg_hash == 0ULL)
+		return false;
+	if (dir_user_id == FGP_DIR_USER_SHARED)
+		dir_user_id = uid_to_userid(current_uid().val);
+	if (dir_user_id > MAX_ANDROID_USER_ID)
 		return false;
 	appid = fgp_pkg_map_lookup_appid(pkg_hash);
 	if (!is_regular_appid(appid))
@@ -698,8 +712,19 @@ static noinline bool fgp_data_err_extract_pkg(int dfd, const char *raw,
 			char base_buf[192];
 			char *bp = d_path(&base_path, base_buf, sizeof(base_buf));
 
-			if (!IS_ERR(bp))
+			if (!IS_ERR(bp)) {
 				found = fgp_parse_data_joined_path(bp, raw, pkg_hash_out, dir_user_out);
+			} else if (PTR_ERR(bp) == -ENAMETOOLONG &&
+				   (strstr(raw, "data") || strstr(raw, ".."))) {
+				char *kbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+
+				if (kbuf) {
+					bp = d_path(&base_path, kbuf, PATH_MAX);
+					if (!IS_ERR(bp))
+						found = fgp_parse_data_joined_path(bp, raw, pkg_hash_out, dir_user_out);
+					kfree(kbuf);
+				}
+			}
 		}
 	}
 
@@ -763,7 +788,8 @@ static int fgp_data_getattr_post(struct ksh_getattr_ctx *ctx)
 		return KSH_ACT_CONTINUE;
 
 	kind = fgp_data_classify_parent_dentry(ctx->path->dentry, &dir_user);
-	if (kind == FGP_DATA_DIR_NONE)
+	/* Only scale st_nlink/st_size/st_blocks on dirs matching /data/app or packages.list 1:1 */
+	if (kind != FGP_DATA_DIR_APP && kind != FGP_DATA_DIR_USER_DATA)
 		return KSH_ACT_CONTINUE;
 
 	req_flag = (kind == FGP_DATA_DIR_APP) ? FGP_PKG_F_DATA_APP : FGP_PKG_F_USER_DATA;
@@ -961,8 +987,9 @@ static bool fgp_vfs_dir_begin(struct ksh_dir_iter_ctx *ctx)
 			ctx->priv = (void *)FGP_DIR_TAG_DATA_APP;
 			return true;
 		}
-		if (kind == FGP_DATA_DIR_USER_DATA) {
-			ctx->priv = (void *)(FGP_DIR_TAG_DATA_USER | ((uintptr_t)dir_user << 2));
+		if (kind == FGP_DATA_DIR_USER_DATA || kind == FGP_DATA_DIR_PROFILES) {
+			u32 tag_user = (dir_user == FGP_DIR_USER_SHARED) ? 0x3FFFU : (dir_user & 0x3FFFU);
+			ctx->priv = (void *)(FGP_DIR_TAG_DATA_USER | ((uintptr_t)tag_user << 2));
 			return true;
 		}
 	}
@@ -982,11 +1009,12 @@ static bool fgp_vfs_dirent_hide(const struct ksh_dirent_ctx *ctx)
 		return fgp_cg_dirent_hide(ctx);
 
 	if ((tag & 3UL) == FGP_DIR_TAG_DATA_APP) {
+		/* Filters legacy Android 10 one-level <pkg>-<rand> entries; Android 11+ top-level ~~<rand>== is skipped */
 		const char *pkg = NULL;
 		size_t pkg_len = 0U;
 
 		if (fgp_extract_data_app_pkg(ctx->name, (size_t)ctx->namlen, &pkg, &pkg_len) &&
-		    fgp_data_should_hide_pkg(fgp_fnv1a_64(pkg, pkg_len), 0U)) {
+		    fgp_data_should_hide_pkg(fgp_fnv1a_64(pkg, pkg_len), FGP_DIR_USER_SHARED)) {
 			fgp_data_record_hit();
 			return true;
 		}
@@ -994,7 +1022,8 @@ static bool fgp_vfs_dirent_hide(const struct ksh_dirent_ctx *ctx)
 	}
 
 	if ((tag & 3UL) == FGP_DIR_TAG_DATA_USER) {
-		u32 dir_user = (u32)(tag >> 2);
+		u32 raw_user = (u32)(tag >> 2);
+		u32 dir_user = (raw_user == 0x3FFFU) ? FGP_DIR_USER_SHARED : raw_user;
 
 		if (fgp_is_pkg_token(ctx->name, (size_t)ctx->namlen) &&
 		    fgp_data_should_hide_pkg(fgp_fnv1a_64(ctx->name, (size_t)ctx->namlen), dir_user)) {
