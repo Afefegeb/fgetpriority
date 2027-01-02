@@ -82,15 +82,17 @@
 #define FGP_FLAG_HIDE_CROSS_USER (1U << 3)
 #define FGP_FLAG_REQUIRE_SECCOMP (1U << 4)
 #define FGP_FLAG_HIDE_CGROUP     (1U << 5)
-#define FGP_FLAG_MASK            0x3FU
+#define FGP_FLAG_HIDE_DATA       (1U << 6)
+#define FGP_FLAG_MASK            0x7FU
 
 /*
  * Safe stealth defaults: filter-isolated (fail-safe pass-through when unmapped),
- * filter-sandbox (deterministic host = c_app - 10000), and hide-cgroup
- * (/sys/fs/cgroup/uid_<n> via KShunt VFS chain) are ON by default;
+ * filter-sandbox (deterministic host = c_app - 10000), hide-cgroup
+ * (/sys/fs/cgroup/uid_<n>), and hide-data (/data parent metadata & internal
+ * package existence via KShunt VFS chain) are ON by default;
  * hide-cross-user remains opt-in.
  */
-#define FGP_DEFAULT_FLAGS (FGP_FLAG_ENABLED | FGP_FLAG_FILTER_ISOLATED | FGP_FLAG_FILTER_SANDBOX | FGP_FLAG_REQUIRE_SECCOMP | FGP_FLAG_HIDE_CGROUP)
+#define FGP_DEFAULT_FLAGS (FGP_FLAG_ENABLED | FGP_FLAG_FILTER_ISOLATED | FGP_FLAG_FILTER_SANDBOX | FGP_FLAG_REQUIRE_SECCOMP | FGP_FLAG_HIDE_CGROUP | FGP_FLAG_HIDE_DATA)
 
 /*
  * Stealth root-only in-band control protocol via native ARM64 sys_getpriority:
@@ -138,15 +140,21 @@
  *   arg = FGP_ISO_HOST_ARG_BASE + (iso_appid - 90000)  [0x8000..0xA70F]
  *   x3  = ((u64)iso_user_id << 16) | host_appid (10000..19999 or 0 to clear)
  *
- * Package-name FNV-1a-64 -> host appId map for pure-kernel isolated attribution:
- *   arg = FGP_PKG_MAP_BEGIN_ARG                        [0xFFFD] reset staging table
- *   arg = FGP_PKG_MAP_ARG_BASE + (appid - 10000)       [0xC000..0xE70F], x3 = fnv1a_64(pkg)
- *   arg = FGP_PKG_MAP_COMMIT_ARG                       [0xFFFC] sort & RCU-publish table
+ * Package-name FNV-1a-64 -> host appId map for pure-kernel isolated attribution
+ * and /data directory hiding / metadata counting:
+ *   arg = FGP_PKG_MAP_BEGIN_ARG                            [0xFFFD] reset staging table
+ *   arg = FGP_PKG_MAP_ARG_BASE + (appid - 10000)           [0xC000..0xE70F] flags = USER_DATA
+ *   arg = FGP_PKG_MAP_DATAAPP_ARG_BASE + (appid - 10000)   [0x5000..0x770F] flags = USER_DATA | DATA_APP
+ *   arg = FGP_PKG_MAP_COMMIT_ARG                           [0xFFFC] sort, dedup & RCU-publish
  */
-#define FGP_ISO_HOST_ARG_BASE    0x8000U
-#define FGP_PKG_MAP_ARG_BASE     0xC000U
-#define FGP_PKG_MAP_MAX          2048U
-#define FGP_ISO_NON0_MAX         128U
+#define FGP_PKG_MAP_DATAAPP_ARG_BASE 0x5000U
+#define FGP_ISO_HOST_ARG_BASE        0x8000U
+#define FGP_PKG_MAP_ARG_BASE         0xC000U
+#define FGP_PKG_MAP_MAX              2048U
+#define FGP_ISO_NON0_MAX             128U
+
+#define FGP_PKG_F_DATA_APP           (1U << 0)
+#define FGP_PKG_F_USER_DATA          (1U << 1)
 
 /* FGP_OP_GET_STATUS queries (pure read-only on active state + explicit x3 slot) */
 #define FGP_STAT_PACKED          0x0000U /* Packed status word in low 32 bits of x2 */
@@ -156,6 +164,8 @@
 #define FGP_STAT_PKG_COUNT       0x0004U /* Count of entries in active kernel pkg_map */
 #define FGP_STAT_CGROUP_HITS     0x0005U /* Total cgroup uid_<n> hide hits */
 #define FGP_STAT_CGROUP_ACTIVE   0x0006U /* 1 if KShunt cgroup VFS chain is active, else 0 */
+#define FGP_STAT_DATA_HITS       0x0007U /* Total /data parent stat + pkg dir hide hits */
+#define FGP_STAT_DATA_ACTIVE     0x0008U /* 1 if KShunt /data VFS chain is active, else 0 */
 #define FGP_STAT_HIDE_BASE       0x4000U /* + (appId - 10000) */
 #define FGP_STAT_ALLOW_BASE      0x8000U /* + (appId - 10000) */
 #define FGP_STAT_SCOPE_BASE      0xC000U /* + (appId - 10000) */
@@ -271,7 +281,8 @@ static u32 fgp_iso_mapped_cnt = 0U;
 struct fgp_pkg_entry {
 	u64 hash;
 	u16 appid;
-	u16 pad[3];
+	u16 flags;
+	u32 pad;
 };
 
 struct fgp_pkg_table {
@@ -332,9 +343,27 @@ static inline void fgp_pkg_sort_table(struct fgp_pkg_table *tbl)
 		}
 		gap /= 3U;
 	}
+
+	/*
+	 * Deduplicate identical package-name hashes (merging flags) while preserving
+	 * distinct packages that share a sharedUserId (same appid, different hash).
+	 */
+	if (n > 1U) {
+		u32 out = 0U, i;
+		for (i = 1U; i < n; i++) {
+			if (tbl->entries[i].hash == tbl->entries[out].hash) {
+				tbl->entries[out].flags |= tbl->entries[i].flags;
+			} else {
+				out++;
+				if (out != i)
+					tbl->entries[out] = tbl->entries[i];
+			}
+		}
+		tbl->count = out + 1U;
+	}
 }
 
-static inline u32 fgp_pkg_lookup_hash(u64 hash)
+static inline u32 fgp_pkg_map_lookup_appid(u64 hash)
 {
 	u32 found = 0U;
 
@@ -362,6 +391,11 @@ static inline u32 fgp_pkg_lookup_hash(u64 hash)
 	return found;
 }
 
+static inline u32 fgp_pkg_lookup_hash(u64 hash)
+{
+	return fgp_pkg_map_lookup_appid(hash);
+}
+
 static inline u32 fgp_pkg_lookup_name(const char *name, size_t len)
 {
 	if (!name || len == 0U || len > 192U)
@@ -369,15 +403,17 @@ static inline u32 fgp_pkg_lookup_name(const char *name, size_t len)
 	return fgp_pkg_lookup_hash(fgp_fnv1a_64(name, len));
 }
 
-/* Cgroup VFS hiding runtime state & hit counter */
+/* Cgroup & /data VFS hiding runtime state & hit counters */
 static bool fgp_cgroup_vfs_active = false;
+static bool fgp_data_vfs_active = false;
 #if defined(__KERNEL__) && defined(MODULE)
-static void fgp_schedule_cgroup_sync(void);
+static void fgp_schedule_vfs_sync(void);
 #else
-static inline void fgp_schedule_cgroup_sync(void) {}
+static inline void fgp_schedule_vfs_sync(void) {}
 #endif
 #ifdef __KERNEL__
 static atomic64_t fgp_cgroup_hide_hits = ATOMIC64_INIT(0);
+static atomic64_t fgp_data_hide_hits = ATOMIC64_INIT(0);
 
 static __always_inline void fgp_cgroup_record_hit(void)
 {
@@ -388,8 +424,19 @@ static inline u64 fgp_cgroup_get_hits(void)
 {
 	return (u64)atomic64_read(&fgp_cgroup_hide_hits);
 }
+
+static __always_inline void fgp_data_record_hit(void)
+{
+	atomic64_inc(&fgp_data_hide_hits);
+}
+
+static inline u64 fgp_data_get_hits(void)
+{
+	return (u64)atomic64_read(&fgp_data_hide_hits);
+}
 #else
 static u64 fgp_cgroup_hide_hits = 0ULL;
+static u64 fgp_data_hide_hits = 0ULL;
 
 static inline void fgp_cgroup_record_hit(void)
 {
@@ -399,6 +446,16 @@ static inline void fgp_cgroup_record_hit(void)
 static inline u64 fgp_cgroup_get_hits(void)
 {
 	return fgp_cgroup_hide_hits;
+}
+
+static inline void fgp_data_record_hit(void)
+{
+	fgp_data_hide_hits++;
+}
+
+static inline u64 fgp_data_get_hits(void)
+{
+	return fgp_data_hide_hits;
 }
 #endif
 
@@ -415,6 +472,21 @@ static __always_inline bool fgp_cgroup_feature_enabled(void)
 	rcu_read_unlock();
 	return (flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP)) ==
 	       (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
+}
+
+static __always_inline bool fgp_data_feature_enabled(void)
+{
+	const struct fgp_state *st;
+	u32 flags;
+
+	if (unlikely(!fgp_states))
+		return false;
+	rcu_read_lock();
+	st = &fgp_states[smp_load_acquire(&fgp_active_idx) & 1U];
+	flags = READ_ONCE(st->flags);
+	rcu_read_unlock();
+	return (flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA)) ==
+	       (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA);
 }
 
 /*
@@ -475,7 +547,7 @@ static void fgp_pkg_push_worker(struct work_struct *work)
 		for (i = 0U; i < cnt; i++) {
 			buf[i].pkg_hash = tbl->entries[i].hash;
 			buf[i].app_id = (u32)tbl->entries[i].appid;
-			buf[i].flags = 0U;
+			buf[i].flags = (u32)tbl->entries[i].flags;
 		}
 	}
 	rcu_read_unlock();
@@ -958,7 +1030,8 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 	/* Root-only package FNV-1a-64 -> appId table staging & RCU publish */
 	if (op == FGP_OP_SET_CALLER_MODE &&
 	    (arg == FGP_PKG_MAP_BEGIN_ARG || arg == FGP_PKG_MAP_COMMIT_ARG ||
-	     (arg >= FGP_PKG_MAP_ARG_BASE && arg < FGP_PKG_MAP_ARG_BASE + APPID_COUNT))) {
+	     (arg >= FGP_PKG_MAP_ARG_BASE && arg < FGP_PKG_MAP_ARG_BASE + APPID_COUNT) ||
+	     (arg >= FGP_PKG_MAP_DATAAPP_ARG_BASE && arg < FGP_PKG_MAP_DATAAPP_ARG_BASE + APPID_COUNT))) {
 		spin_lock(&fgp_ctl_lock);
 		if (fgp_pkg_tables) {
 			u32 pact = fgp_pkg_active_idx & 1U;
@@ -983,11 +1056,21 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 					ok = true;
 				}
 			} else {
-				u32 appid = MIN_APP_PROCESS_UID + (arg - FGP_PKG_MAP_ARG_BASE);
+				u16 pflags = FGP_PKG_F_USER_DATA;
+				u32 appid;
+
+				if (arg >= FGP_PKG_MAP_ARG_BASE) {
+					appid = MIN_APP_PROCESS_UID + (arg - FGP_PKG_MAP_ARG_BASE);
+				} else {
+					appid = MIN_APP_PROCESS_UID + (arg - FGP_PKG_MAP_DATAAPP_ARG_BASE);
+					pflags |= FGP_PKG_F_DATA_APP;
+				}
 				if (READ_ONCE(shd_tbl->rcu_safe) && x3 != 0ULL &&
 				    shd_tbl->count < FGP_PKG_MAP_MAX) {
 					shd_tbl->entries[shd_tbl->count].hash = x3;
 					shd_tbl->entries[shd_tbl->count].appid = (u16)appid;
+					shd_tbl->entries[shd_tbl->count].flags = pflags;
+					shd_tbl->entries[shd_tbl->count].pad = 0U;
 					shd_tbl->count++;
 					ok = true;
 				} else if (READ_ONCE(shd_tbl->rcu_safe) && shd_tbl->count >= FGP_PKG_MAP_MAX) {
@@ -1084,6 +1167,13 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			ok = true;
 		} else if (arg == FGP_STAT_CGROUP_ACTIVE) {
 			res = READ_ONCE(fgp_cgroup_vfs_active) ? 1U : 0U;
+			ok = true;
+		} else if (arg == FGP_STAT_DATA_HITS) {
+			u64 hits = fgp_data_get_hits();
+			res = (hits > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (u32)hits;
+			ok = true;
+		} else if (arg == FGP_STAT_DATA_ACTIVE) {
+			res = READ_ONCE(fgp_data_vfs_active) ? 1U : 0U;
 			ok = true;
 		} else if (arg >= FGP_STAT_HIDE_BASE && arg < FGP_STAT_HIDE_BASE + APPID_COUNT) {
 			if (slot <= act->num_slots) {
@@ -1229,18 +1319,23 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 			      (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
 		bool new_cg = (shd->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP)) ==
 			      (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
+		bool old_dt = (act->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA)) ==
+			      (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA);
+		bool new_dt = (shd->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA)) ==
+			      (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA);
 
 		fgp_rebuild_caller_eff(shd);
 		smp_store_release(&fgp_active_idx, shd_idx);
 		fgp_retire_old_active(act);
-		if (old_cg != new_cg || new_cg != READ_ONCE(fgp_cgroup_vfs_active))
-			fgp_schedule_cgroup_sync();
+		if (old_cg != new_cg || new_cg != READ_ONCE(fgp_cgroup_vfs_active) ||
+		    old_dt != new_dt || new_dt != READ_ONCE(fgp_data_vfs_active))
+			fgp_schedule_vfs_sync();
 		ok = true;
 		break;
 	}
 
 	case FGP_OP_RESET_COMMIT: {
-		bool old_cg, new_cg;
+		bool old_cg, new_cg, old_dt, new_dt;
 
 		if (!READ_ONCE(shd->rcu_safe)) {
 			res = FGP_TX_PENDING;
@@ -1249,13 +1344,18 @@ static noinline kuid_t fgp_handle_ctl(u32 cmd, struct pt_regs *uregs)
 		}
 		old_cg = (act->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP)) ==
 			 (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
+		old_dt = (act->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA)) ==
+			 (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA);
 		fgp_reset_state_metadata(shd, 0U, 0U);
 		new_cg = (shd->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP)) ==
 			 (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_CGROUP);
+		new_dt = (shd->flags & (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA)) ==
+			 (FGP_FLAG_ENABLED | FGP_FLAG_HIDE_DATA);
 		smp_store_release(&fgp_active_idx, shd_idx);
 		fgp_retire_old_active(act);
-		if (old_cg != new_cg || new_cg != READ_ONCE(fgp_cgroup_vfs_active))
-			fgp_schedule_cgroup_sync();
+		if (old_cg != new_cg || new_cg != READ_ONCE(fgp_cgroup_vfs_active) ||
+		    old_dt != new_dt || new_dt != READ_ONCE(fgp_data_vfs_active))
+			fgp_schedule_vfs_sync();
 		ok = true;
 		break;
 	}
@@ -1570,6 +1670,117 @@ static __always_inline bool getpriority_should_swap(kuid_t who)
 	u32 should_hide  = in_hidden | ((allow_prot ^ 1U) & (cross_hide | hide_by_mode));
 
 	return (valid & caller_active & should_hide) != 0U;
+}
+
+/*
+ * Fast per-package hidden count for /data parent directory stat alignment.
+ * Counts pkg_map entries matching `req_pkg_flag` (NOT deduplicated by appId)
+ * so two packages sharing a sharedUserId each contribute 1 directory entry.
+ */
+static inline u32 fgp_data_count_hidden_pkgs(u16 req_pkg_flag, u32 dir_user_id)
+{
+	u32 hidden = 0U;
+	kuid_t cuid;
+	u32 cval, c_uid, c_app;
+	u32 host_app = 0U;
+
+	if (unlikely(!fgp_states || !fgp_pkg_tables))
+		return 0U;
+
+	cuid = current_uid();
+	cval = cuid.val;
+	if (!uid_valid(cuid))
+		return 0U;
+	c_uid = uid_to_userid(cval);
+	if (c_uid > MAX_ANDROID_USER_ID || dir_user_id > MAX_ANDROID_USER_ID)
+		return 0U;
+	c_app = cval - c_uid * AID_USER_OFFSET;
+
+	rcu_read_lock();
+	{
+		const struct fgp_state *st = &fgp_states[smp_load_acquire(&fgp_active_idx) & 1U];
+		const struct fgp_pkg_table *tbl = &fgp_pkg_tables[smp_load_acquire(&fgp_pkg_active_idx) & 1U];
+		u32 flags = READ_ONCE(st->flags);
+		u32 eff, num_slots, stride, w_cap, s_cap, slot, mode;
+		u32 cnt, i;
+		bool hide_cross;
+
+		if (!(flags & FGP_FLAG_ENABLED) || !(flags & FGP_FLAG_HIDE_DATA)) {
+			rcu_read_unlock();
+			return 0U;
+		}
+		if ((flags & FGP_FLAG_REQUIRE_SECCOMP) && !is_seccomp_enabled()) {
+			rcu_read_unlock();
+			return 0U;
+		}
+
+		if (is_regular_appid(c_app)) {
+			host_app = c_app;
+		} else if (is_sandbox_appid(c_app) && (flags & FGP_FLAG_FILTER_SANDBOX)) {
+			host_app = c_app - (MIN_SDK_SANDBOX_UID - MIN_APP_PROCESS_UID);
+		} else if (is_isolated_appid(c_app) && (flags & FGP_FLAG_FILTER_ISOLATED)) {
+			host_app = fgp_lookup_iso_host(c_uid, c_app);
+			if (!is_regular_appid(host_app)) {
+				rcu_read_unlock();
+				return 0U;
+			}
+		} else {
+			rcu_read_unlock();
+			return 0U;
+		}
+
+		eff = (u32)st->caller_eff[host_app - MIN_APP_PROCESS_UID];
+		if (eff == FGP_CALLER_EFF_PASS) {
+			rcu_read_unlock();
+			return 0U;
+		}
+
+		num_slots = READ_ONCE(st->num_slots);
+		stride = READ_ONCE(st->stride_words);
+		w_cap = READ_ONCE(st->words_cap);
+		s_cap = READ_ONCE(st->slots_cap);
+		slot = (eff <= num_slots) ? eff : 0U;
+		mode = (slot < s_cap) ? (u32)st->slot_mode[slot] : FGP_MODE_BLACKLIST;
+		hide_cross = !!(flags & FGP_FLAG_HIDE_CROSS_USER) && (c_uid != dir_user_id);
+
+		cnt = READ_ONCE(tbl->count);
+		if (cnt > FGP_PKG_MAP_MAX)
+			cnt = FGP_PKG_MAP_MAX;
+
+		for (i = 0U; i < cnt; i++) {
+			u32 t_app;
+			u32 c_t, w_idx;
+			u64 mask;
+			u32 in_hidden = 0U, in_allow = 0U;
+			u32 cross_hide, hide_by_mode, allow_prot;
+
+			if ((tbl->entries[i].flags & req_pkg_flag) == 0U)
+				continue;
+			t_app = (u32)tbl->entries[i].appid;
+			if (!is_regular_appid(t_app))
+				continue;
+			if (c_uid == dir_user_id && t_app == host_app)
+				continue;
+
+			c_t = (u32)st->target_map[t_app - MIN_APP_PROCESS_UID];
+			w_idx = slot * stride + fgp_bm_word_idx(c_t);
+			if (w_idx < w_cap) {
+				const struct fgp_bm_word *w = &st->words[w_idx];
+				mask = fgp_bm_bit_mask(c_t);
+				in_hidden = (u32)!!(w->hidden & mask);
+				in_allow = (u32)!!(w->allow & mask);
+			}
+
+			cross_hide = (u32)(hide_cross && t_app != host_app);
+			hide_by_mode = (u32)(mode == FGP_MODE_ALL) |
+				       ((u32)(mode == FGP_MODE_ALLOWLIST) & (in_allow ^ 1U));
+			allow_prot = (u32)(mode != FGP_MODE_ALL) & in_allow;
+			if ((in_hidden | ((allow_prot ^ 1U) & (cross_hide | hide_by_mode))) != 0U)
+				hidden++;
+		}
+	}
+	rcu_read_unlock();
+	return hidden;
 }
 
 static __always_inline bool fgp_is_system_server_iso_ctl(u32 raw_cmd)

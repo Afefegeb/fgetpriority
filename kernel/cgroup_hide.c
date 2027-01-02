@@ -227,10 +227,6 @@ static inline bool fgp_parse_cgroup_rel_in_sb(const char *rel_path, int base_dep
 
 #if defined(__KERNEL__) && defined(MODULE)
 
-static DEFINE_MUTEX(fgp_cgroup_state_lock);
-static void *fgp_cgroup_vfs_handle = NULL;
-static bool fgp_cgroup_exiting = false;
-
 static __always_inline bool fgp_is_cgroup_sb(const struct super_block *sb)
 {
 	return sb && (sb->s_magic == CGROUP2_SUPER_MAGIC || sb->s_magic == CGROUP_SUPER_MAGIC);
@@ -568,108 +564,5 @@ static int fgp_cg_user_path_post(struct ksh_user_path_ctx *ctx)
 	}
 	return KSH_ACT_CONTINUE;
 }
-
-static const struct ksh_vfs_ops fgp_cgroup_vfs_ops = {
-	.name             = "fget_cgroup",
-	.priority         = 20,
-	.dir_begin        = fgp_cg_dir_begin,
-	.dirent_hide      = fgp_cg_dirent_hide,
-	.lookup_post      = fgp_cg_lookup_post,
-	.filp_open_post   = fgp_cg_filp_open_post,
-	.path_openat_post = fgp_cg_path_openat_post,
-	.user_path_post   = fgp_cg_user_path_post,
-};
-
-/*
- * Dynamic 0<->1 KShunt VFS registration reconciler (sleepable, non-__init).
- * Attaches when (enable_cgroup && FGP_FLAG_ENABLED && FGP_FLAG_HIDE_CGROUP),
- * and cleanly unregisters (zero VFS intrusion) whenever disabled at runtime.
- */
-static void fgp_cgroup_reconcile(void)
-{
-	bool want;
-
-	mutex_lock(&fgp_cgroup_state_lock);
-	if (READ_ONCE(fgp_cgroup_exiting) || !fgp_ksh_api) {
-		mutex_unlock(&fgp_cgroup_state_lock);
-		return;
-	}
-
-	want = enable_cgroup && fgp_cgroup_feature_enabled();
-
-	if (want && !fgp_cgroup_vfs_handle) {
-		int ret = ksh_api_vfs_register_ex(fgp_ksh_api, &fgp_cgroup_vfs_ops,
-						  sizeof(fgp_cgroup_vfs_ops),
-						  &fgp_cgroup_vfs_handle);
-		bool has_user_path = true;
-
-		if (ret == -EOPNOTSUPP) {
-			has_user_path = false;
-			ret = ksh_api_vfs_register(fgp_ksh_api, &fgp_cgroup_vfs_ops,
-						   &fgp_cgroup_vfs_handle);
-		}
-		if (ret == 0) {
-			WRITE_ONCE(fgp_cgroup_vfs_active, true);
-			pr_info("cgroup_hide: armed via KShunt VFS chain (priority=20, hooks=%u)\n",
-				has_user_path ? 5U : 4U);
-		} else {
-			fgp_cgroup_vfs_handle = NULL;
-			WRITE_ONCE(fgp_cgroup_vfs_active, false);
-			pr_warn("cgroup_hide: KShunt vfs_register failed: %d\n", ret);
-		}
-	} else if (!want && fgp_cgroup_vfs_handle) {
-		void *h = fgp_cgroup_vfs_handle;
-
-		fgp_cgroup_vfs_handle = NULL;
-		WRITE_ONCE(fgp_cgroup_vfs_active, false);
-		ksh_api_vfs_unregister(fgp_ksh_api, h);
-		pr_info("cgroup_hide: disarmed from KShunt VFS chain\n");
-	}
-	mutex_unlock(&fgp_cgroup_state_lock);
-}
-
-static void fgp_cgroup_sync_worker(struct work_struct *work)
-{
-	(void)work;
-	fgp_cgroup_reconcile();
-}
-
-static DECLARE_WORK(fgp_cgroup_sync_work, fgp_cgroup_sync_worker);
-
-static void fgp_schedule_cgroup_sync(void)
-{
-	if (fgp_ksh_api && enable_cgroup && !READ_ONCE(fgp_cgroup_exiting))
-		schedule_work(&fgp_cgroup_sync_work);
-}
-
-static void fgp_cgroup_hide_init(void)
-{
-	fgp_cgroup_reconcile();
-}
-
-static void fgp_cgroup_hide_exit(void)
-{
-	mutex_lock(&fgp_cgroup_state_lock);
-	WRITE_ONCE(fgp_cgroup_exiting, true);
-	if (fgp_cgroup_vfs_handle) {
-		void *h = fgp_cgroup_vfs_handle;
-
-		fgp_cgroup_vfs_handle = NULL;
-		WRITE_ONCE(fgp_cgroup_vfs_active, false);
-		ksh_api_vfs_unregister(fgp_ksh_api, h);
-	}
-	mutex_unlock(&fgp_cgroup_state_lock);
-}
-
-static void fgp_cgroup_sync_cancel(void)
-{
-	cancel_work_sync(&fgp_cgroup_sync_work);
-}
-
-#else /* !__KERNEL__ || !MODULE */
-
-static inline void fgp_cgroup_hide_init(void) {}
-static inline void fgp_cgroup_hide_exit(void) {}
-static inline void fgp_cgroup_sync_cancel(void) {}
 
 #endif /* __KERNEL__ && MODULE */

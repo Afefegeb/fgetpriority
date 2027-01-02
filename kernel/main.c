@@ -37,6 +37,10 @@ static bool enable_cgroup = true;
 module_param(enable_cgroup, bool, 0444);
 MODULE_PARM_DESC(enable_cgroup, "Allow KShunt shared VFS cgroup uid_<n> hooks (default: true; follows hide_cgroup flag dynamically; set 0 to force-disable)");
 
+static bool enable_data = true;
+module_param(enable_data, bool, 0444);
+MODULE_PARM_DESC(enable_data, "Allow KShunt shared VFS /data parent metadata & internal package hiding (default: true; follows hide_data flag dynamically; set 0 to force-disable)");
+
 static __nocfi unsigned long __fgp_kallsyms_lookup(const char *name)
 {
 	if (fgp_ksh_api)
@@ -120,6 +124,7 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 #include "arch.h"
 #include "routine.h"
 #include "cgroup_hide.c"
+#include "data_hide.c"
 #include "routine_kp.c"
 #include "routine_raw.c"
 
@@ -180,9 +185,9 @@ static int __init fgetpriority_init(void)
 	return ret;
 
 hooks_ready:
-	/* Sync cgroup uid_<n> VFS hooks with active flags via KShunt shared chain */
+	/* Sync unified cgroup + /data VFS hooks with active flags via KShunt shared chain */
 #ifdef MODULE
-	fgp_cgroup_hide_init();
+	fgp_vfs_hide_init();
 #endif
 
 #ifdef MODULE
@@ -202,8 +207,8 @@ static void __exit fgetpriority_exit(void)
 	else
 		pr_info("kobject_add ret: %d\n", ret);
 
-	/* 1. Unregister KShunt shared VFS cgroup hooks (4-stage per-CPU drain inside Hub) */
-	fgp_cgroup_hide_exit();
+	/* 1. Mark VFS exiting and unregister KShunt shared VFS node (4-stage per-CPU drain inside Hub) */
+	fgp_vfs_hide_exit();
 
 	/* 2. Detach KShunt exclusive find_user raw hook (rollback + sync_rcu_tasks inside Hub) */
 	(void)getpriority_hook_exit();
@@ -213,7 +218,7 @@ static void __exit fgetpriority_exit(void)
 
 	/* 4. Wait for any in-flight fgp_handle_ctl() / readers before cancelling workqueues */
 	synchronize_rcu();
-	fgp_cgroup_sync_cancel();
+	fgp_vfs_sync_cancel();
 	fgp_ksh_pkg_sync_cancel();
 
 	/* 5. Release KShunt ISO service & module reference */

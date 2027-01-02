@@ -48,6 +48,7 @@ typedef unsigned long size_t;
 #define FGP_FLAG_HIDE_CROSS_USER (1U << 3)
 #define FGP_FLAG_REQUIRE_SECCOMP (1U << 4)
 #define FGP_FLAG_HIDE_CGROUP     (1U << 5)
+#define FGP_FLAG_HIDE_DATA       (1U << 6)
 
 #define FGP_CTL_MAGIC            0xF6900000U
 #define FGP_CTL_IN_MAGIC         0x000000005A5A0000ULL
@@ -83,8 +84,9 @@ typedef unsigned long size_t;
 #define FGP_SS_TGID_ARG          0xFFFEU
 #define FGP_PKG_MAP_BEGIN_ARG    0xFFFDU
 #define FGP_PKG_MAP_COMMIT_ARG   0xFFFCU
-#define FGP_ISO_HOST_ARG_BASE    0x8000U
-#define FGP_PKG_MAP_ARG_BASE     0xC000U
+#define FGP_PKG_MAP_DATAAPP_ARG_BASE 0x5000U
+#define FGP_ISO_HOST_ARG_BASE        0x8000U
+#define FGP_PKG_MAP_ARG_BASE         0xC000U
 
 #define FGP_STAT_PACKED          0x0000U
 #define FGP_STAT_ISO_COUNT       0x0001U
@@ -93,6 +95,8 @@ typedef unsigned long size_t;
 #define FGP_STAT_PKG_COUNT       0x0004U
 #define FGP_STAT_CGROUP_HITS     0x0005U
 #define FGP_STAT_CGROUP_ACTIVE   0x0006U
+#define FGP_STAT_DATA_HITS       0x0007U
+#define FGP_STAT_DATA_ACTIVE     0x0008U
 #define FGP_STAT_HIDE_BASE       0x4000U
 #define FGP_STAT_ALLOW_BASE      0x8000U
 #define FGP_STAT_SCOPE_BASE      0xC000U
@@ -110,6 +114,7 @@ typedef unsigned long size_t;
 #define SYS_ioprio_get           31
 #define SYS_openat               56
 #define SYS_close                57
+#define SYS_getdents64           61
 #define SYS_read                 63
 #define SYS_write                64
 #define SYS_exit_group           94
@@ -185,6 +190,16 @@ static long raw_ioprio_get(int which, uint32_t who)
 static long raw_open_ro(const char *path)
 {
 	return sys_call4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0);
+}
+
+static long raw_openat_ro(int dirfd, const char *path)
+{
+	return sys_call4(SYS_openat, dirfd, (long)path, O_RDONLY, 0);
+}
+
+static long raw_getdents64(int fd, void *buf, size_t len)
+{
+	return sys_call3(SYS_getdents64, fd, (long)buf, (long)len);
 }
 
 static long raw_read(int fd, void *buf, size_t len)
@@ -783,11 +798,15 @@ static int cmd_status(void)
 	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_CGROUP_HITS, 0, &cgroup_hits);
 	uint32_t cgroup_active = 0;
 	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_CGROUP_ACTIVE, 0, &cgroup_active);
+	uint32_t data_hits = 0;
+	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_DATA_HITS, 0, &data_hits);
+	uint32_t data_active = 0;
+	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_DATA_ACTIVE, 0, &data_active);
 
 	uint32_t btype = (packed & 0x3U) | (((packed >> 5) & 0x3U) << 2);
 	uint32_t mode = (packed >> 2) & 0x3U;
 	uint32_t cmode = (packed >> 4) & 0x1U;
-	uint32_t flags = (packed >> 8) & 0x3FU;
+	uint32_t flags = (packed >> 8) & 0x7FU;
 	uint32_t active_profiles = (packed >> 16) & 0xFFU;
 	send_ctl_val(FGP_OP_GET_STATUS, FGP_STAT_PROFILE_COUNT, 0, &active_profiles);
 
@@ -833,6 +852,12 @@ static int cmd_status(void)
 	out_str(cgroup_active ? "true" : "false");
 	out_str(",\"cgroup_hits\":");
 	out_i64(cgroup_hits);
+	out_str(",\"hide_data\":");
+	out_str((flags & FGP_FLAG_HIDE_DATA) ? "true" : "false");
+	out_str(",\"data_active\":");
+	out_str(data_active ? "true" : "false");
+	out_str(",\"data_hits\":");
+	out_i64(data_hits);
 	out_str("}\n");
 	return 0;
 }
@@ -877,6 +902,129 @@ static uint64_t ctl_fnv1a_64(const char *s, size_t len)
 	return h;
 }
 
+#define CTL_DATA_APP_MAX 2048U
+static uint64_t g_data_app_hashes[CTL_DATA_APP_MAX];
+static uint32_t g_data_app_cnt = 0U;
+
+struct ctl_dirent64 {
+	uint64_t d_ino;
+	int64_t  d_off;
+	uint16_t d_reclen;
+	uint8_t  d_type;
+	char     d_name[];
+};
+
+static void ctl_data_app_record_entry(const char *name)
+{
+	if (!name || name[0] == '.' || (name[0] == '~' && name[1] == '~'))
+		return;
+	size_t i = 0;
+	int has_dot = 0;
+	while (name[i] && name[i] != '-') {
+		char c = name[i];
+		if (c == '.')
+			has_dot = 1;
+		else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			   (c >= '0' && c <= '9') || c == '_'))
+			return;
+		i++;
+	}
+	if (name[i] != '-' || !has_dot || i < 3U || i > 192U)
+		return;
+	if (g_data_app_cnt < CTL_DATA_APP_MAX)
+		g_data_app_hashes[g_data_app_cnt++] = ctl_fnv1a_64(name, i);
+}
+
+static void ctl_data_app_sort(void)
+{
+	uint32_t n = g_data_app_cnt;
+	uint32_t gap = 1U;
+	while (gap < n / 3U)
+		gap = gap * 3U + 1U;
+	while (gap >= 1U) {
+		for (uint32_t i = gap; i < n; i++) {
+			uint64_t key = g_data_app_hashes[i];
+			uint32_t j = i;
+			while (j >= gap && g_data_app_hashes[j - gap] > key) {
+				g_data_app_hashes[j] = g_data_app_hashes[j - gap];
+				j -= gap;
+			}
+			g_data_app_hashes[j] = key;
+		}
+		gap /= 3U;
+	}
+}
+
+static int ctl_data_app_contains(uint64_t hash)
+{
+	uint32_t lo = 0U, hi = g_data_app_cnt;
+	while (lo < hi) {
+		uint32_t mid = lo + ((hi - lo) >> 1);
+		uint64_t mh = g_data_app_hashes[mid];
+		if (mh < hash)
+			lo = mid + 1U;
+		else if (mh > hash)
+			hi = mid;
+		else
+			return 1;
+	}
+	return 0;
+}
+
+static void ctl_scan_data_app_dir(void)
+{
+	g_data_app_cnt = 0U;
+#ifndef FGPCTL_HOST_TEST
+	long root_fd = raw_open_ro("/data/app");
+	if (root_fd < 0)
+		return;
+
+	char buf[4096];
+	char subbuf[2048];
+	for (;;) {
+		long n = raw_getdents64((int)root_fd, buf, sizeof(buf));
+		if (n <= 0)
+			break;
+		long off = 0;
+		while (off < n) {
+			const struct ctl_dirent64 *de = (const struct ctl_dirent64 *)(buf + off);
+			if (de->d_reclen == 0)
+				break;
+			off += de->d_reclen;
+			const char *dname = de->d_name;
+			if (dname[0] == '.' && (dname[1] == '\0' || (dname[1] == '.' && dname[2] == '\0')))
+				continue;
+			if (dname[0] == '~' && dname[1] == '~') {
+				/* Android 11+ two-level: /data/app/~~<rand>/<pkg>-<rand> */
+				long sub_fd = raw_openat_ro((int)root_fd, dname);
+				if (sub_fd >= 0) {
+					for (;;) {
+						long sn = raw_getdents64((int)sub_fd, subbuf, sizeof(subbuf));
+						if (sn <= 0)
+							break;
+						long soff = 0;
+						while (soff < sn) {
+							const struct ctl_dirent64 *sde =
+								(const struct ctl_dirent64 *)(subbuf + soff);
+							if (sde->d_reclen == 0)
+								break;
+							soff += sde->d_reclen;
+							ctl_data_app_record_entry(sde->d_name);
+						}
+					}
+					raw_close((int)sub_fd);
+				}
+			} else {
+				/* Legacy one-level: /data/app/<pkg>-<rand> */
+				ctl_data_app_record_entry(dname);
+			}
+		}
+	}
+	raw_close((int)root_fd);
+	ctl_data_app_sort();
+#endif
+}
+
 static int sync_pkgs_line(char *line)
 {
 	char *p = line;
@@ -904,12 +1052,15 @@ static int sync_pkgs_line(char *line)
 		return 0;
 
 	uint64_t h = ctl_fnv1a_64(pkg, pkg_len);
-	uint32_t arg = FGP_PKG_MAP_ARG_BASE + (appid - MIN_APP_PROCESS_UID);
+	uint32_t base = ctl_data_app_contains(h) ? FGP_PKG_MAP_DATAAPP_ARG_BASE : FGP_PKG_MAP_ARG_BASE;
+	uint32_t arg = base + (appid - MIN_APP_PROCESS_UID);
 	return send_ctl(FGP_OP_SET_CALLER_MODE, arg, h) ? 0 : 1;
 }
 
 static int cmd_iso_sync_pkgs(const char *path)
 {
+	ctl_scan_data_app_dir();
+
 	long fd = raw_open_ro(path);
 	if (fd < 0)
 		return 1;

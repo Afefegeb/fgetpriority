@@ -949,6 +949,7 @@ struct FgpConfig {
     bool hide_cross_user = false;
     bool require_seccomp = true;
     bool hide_cgroup = true;
+    bool hide_data = true;
     bool auto_allow_system = true;
     bool hma_auto_sync = false;
 
@@ -1007,6 +1008,7 @@ static void parse_config_text(const std::string &text, FgpConfig &cfg) {
         else if (k == "hide_cross_user") cfg.hide_cross_user = (v == "1");
         else if (k == "require_seccomp") cfg.require_seccomp = (v == "1");
         else if (k == "hide_cgroup") cfg.hide_cgroup = (v == "1");
+        else if (k == "hide_data") cfg.hide_data = (v == "1");
         else if (k == "auto_allow_system") cfg.auto_allow_system = (v == "1");
         else if (k == "hma_auto_sync") cfg.hma_auto_sync = (v == "1");
         else if (k == "hide_pkg" && !v.empty()) cfg.hide_pkg.insert(v);
@@ -1070,6 +1072,7 @@ static std::string serialize_config(const FgpConfig &cfg) {
     out += std::string("hide_cross_user=") + (cfg.hide_cross_user ? "1\n" : "0\n");
     out += std::string("require_seccomp=") + (cfg.require_seccomp ? "1\n" : "0\n");
     out += std::string("hide_cgroup=") + (cfg.hide_cgroup ? "1\n" : "0\n");
+    out += std::string("hide_data=") + (cfg.hide_data ? "1\n" : "0\n");
     out += std::string("auto_allow_system=") + (cfg.auto_allow_system ? "1\n" : "0\n");
     out += std::string("hma_auto_sync=") + (cfg.hma_auto_sync ? "1\n" : "0\n");
 
@@ -1503,6 +1506,7 @@ static int do_sync_once(const std::string &trigger, bool early, bool force) {
         cfg.filter_sandbox = true;
         cfg.require_seccomp = true;
         cfg.hide_cgroup = true;
+        cfg.hide_data = true;
     }
 
     if (!force && had_conf && !cfg.hma_auto_sync) {
@@ -1570,6 +1574,9 @@ static int do_sync_once(const std::string &trigger, bool early, bool force) {
     bool has_runtime = (access(kRuntimeFile, R_OK) == 0);
     if (!force && has_runtime && read_file_all(kHashFile, prev_hash) && prev_hash == hash_str &&
         existing_conf == new_conf) {
+        if ((trigger == "data_app" || trigger == "packages") && access(kPkgList, R_OK) == 0) {
+            (void)run_fgpctl_iso("sync-pkgs", kPkgList);
+        }
         ensure_kernel_iso_ready(false);
         return 0;
     }
@@ -1695,9 +1702,10 @@ static int cmd_watch() {
 
     std::string hma_dir;
     int wd_hma  = -1;
-    int wd_misc = inotify_add_watch(inotify_fd, "/data/misc", IN_CREATE | IN_MOVED_TO);
-    int wd_sys  = inotify_add_watch(inotify_fd, "/data/system", IN_CREATE | IN_MOVED_TO);
-    int wd_conf = inotify_add_watch(inotify_fd, kConfDir, IN_CLOSE_WRITE | IN_MOVED_TO);
+    int wd_misc     = inotify_add_watch(inotify_fd, "/data/misc", IN_CREATE | IN_MOVED_TO);
+    int wd_sys      = inotify_add_watch(inotify_fd, "/data/system", IN_CREATE | IN_MOVED_TO);
+    int wd_data_app = inotify_add_watch(inotify_fd, "/data/app", IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM);
+    int wd_conf     = inotify_add_watch(inotify_fd, kConfDir, IN_CLOSE_WRITE | IN_MOVED_TO);
 
     auto refresh_hma_watch = [&]() {
         std::string cur = find_hma_dir();
@@ -1798,6 +1806,10 @@ static int cmd_watch() {
                             pending_trigger = "hma_dir";
                             deadline_ms = monotonic_ms() + kDebounceMs;
                         }
+                    } else if (wd_data_app >= 0 && ev->wd == wd_data_app) {
+                        pending_sync = true;
+                        if (pending_trigger.empty()) pending_trigger = "data_app";
+                        deadline_ms = monotonic_ms() + kDebounceMs;
                     } else if (ev->wd == wd_conf) {
                         if (std::strcmp(name, "config.conf") == 0) {
                             bool enabled_now = false;
@@ -1833,6 +1845,7 @@ static int cmd_watch() {
 
     (void)wd_misc;
     (void)wd_sys;
+    (void)wd_data_app;
     (void)wd_conf;
     close(inotify_fd);
     unlink(kWatchPid);

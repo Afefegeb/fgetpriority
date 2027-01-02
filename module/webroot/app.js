@@ -45,6 +45,8 @@
       sec_uid_rules: "UID 防检测与隔离策略",
       opt_cgroup_title: "隐藏 cgroup UID 目录 (/sys/fs/cgroup/uid_*)",
       opt_cgroup_desc: "默认开启（GKI）：通过 KShunt 共享 VFS 链按当前 UID 策略隐藏 /sys/fs/cgroup/uid_<n> 目录及其子项，可与 FuseVeil 无冲突共存",
+      opt_data_title: "隐藏 /data 包目录与父目录元数据对齐",
+      opt_data_desc: "默认开启（GKI）：无侵入对齐 /data/app、/data/user/<n>、/data/user_de/<n>、/data/misc/profiles/* 的 st_nlink/st_size/st_blocks，并将隐藏包目录的 Native 探测（-EACCES）统一洗为 -ENOENT",
       opt_isolated_title: "过滤隔离进程调用者 (90000–99999)",
       opt_isolated_desc: "默认开启：GKI 下由纯内核被动监听 Zygote 通道并自动补扫已运行进程（零 Zygisk、无需软重启）；非 GKI/KPM 保留 Zygisk 桥兜底，未映射时安全直通",
       opt_sandbox_title: "过滤 SDK 沙盒调用者 (20000–29999)",
@@ -169,6 +171,8 @@
       sec_uid_rules: "UID Anti-Detection & Isolation",
       opt_cgroup_title: "Hide cgroup UID Directories (/sys/fs/cgroup/uid_*)",
       opt_cgroup_desc: "On by default (GKI): hides /sys/fs/cgroup/uid_<n> entries and subpaths using the active UID policy via KShunt's shared VFS chain, coexisting conflict-free with FuseVeil.",
+      opt_data_title: "Hide /data Package Dirs & Align Parent Metadata",
+      opt_data_desc: "On by default (GKI): non-invasively aligns st_nlink/st_size/st_blocks on /data/app, /data/user/<n>, /data/user_de/<n>, and /data/misc/profiles/* while masking hidden package probes (-EACCES -> -ENOENT).",
       opt_isolated_title: "Filter Isolated Callers (90000-99999)",
       opt_isolated_desc: "On by default: pure-kernel Zygote sniffer + catch-up scan on GKI (zero Zygisk, no soft reboot needed); legacy Zygisk bridge kept for non-GKI/KPM. Host-self allowed; unmapped fails safe.",
       opt_sandbox_title: "Filter SDK Sandbox Callers (20000-29999)",
@@ -280,6 +284,7 @@
     hide_cross_user: false,
     require_seccomp: true,
     hide_cgroup: true,
+    hide_data: true,
     auto_allow_system: true,
     hma_auto_sync: false,
     hide_pkg: new Set(),
@@ -372,6 +377,7 @@
       hide_cross_user: src.hide_cross_user,
       require_seccomp: src.require_seccomp,
       hide_cgroup: src.hide_cgroup,
+      hide_data: src.hide_data,
       auto_allow_system: src.auto_allow_system,
       hma_auto_sync: !!src.hma_auto_sync,
       hide_pkg: new Set(src.hide_pkg),
@@ -430,6 +436,7 @@
       else if (k === "hide_cross_user") cfg.hide_cross_user = v === "1";
       else if (k === "require_seccomp") cfg.require_seccomp = v === "1";
       else if (k === "hide_cgroup") cfg.hide_cgroup = v === "1";
+      else if (k === "hide_data") cfg.hide_data = v === "1";
       else if (k === "auto_allow_system") cfg.auto_allow_system = v === "1";
       else if (k === "hma_auto_sync") cfg.hma_auto_sync = v === "1";
       else if (k === "hide_pkg" && v) cfg.hide_pkg.add(v);
@@ -496,6 +503,7 @@
       `hide_cross_user=${cfg.hide_cross_user ? 1 : 0}`,
       `require_seccomp=${cfg.require_seccomp ? 1 : 0}`,
       `hide_cgroup=${cfg.hide_cgroup ? 1 : 0}`,
+      `hide_data=${cfg.hide_data ? 1 : 0}`,
       `auto_allow_system=${cfg.auto_allow_system ? 1 : 0}`,
       `hma_auto_sync=${cfg.hma_auto_sync ? 1 : 0}`
     ];
@@ -601,6 +609,10 @@
       const cgHits = Number(k.cgroup_hits || 0);
       parts.push(lang === "zh" ? `cgroup 拦截 ${cgHits}` : `cgroup ${cgHits}`);
     }
+    if (k.data_active) {
+      const dataHits = Number(k.data_hits || 0);
+      parts.push(lang === "zh" ? `/data 拦截 ${dataHits}` : `/data ${dataHits}`);
+    }
     meta.textContent = parts.join(" · ");
     const kprobeWarnBtn = $("kprobeWarnBtn");
     if (kprobeWarnBtn) {
@@ -628,6 +640,7 @@
       hma_config: "HMA 配置变更",
       preset_cache: "预设缓存更新",
       packages: "应用安装/卸载",
+      data_app: "/data/app 变更",
       hma_dir: "HMA 目录重建",
       boot: "开机同步",
       startup: "启动校准",
@@ -638,6 +651,7 @@
       hma_config: "HMA config",
       preset_cache: "preset cache",
       packages: "app change",
+      data_app: "/data/app change",
       hma_dir: "HMA dir",
       boot: "boot",
       startup: "startup",
@@ -773,6 +787,7 @@
     $("optHideCrossUser").checked = config.hide_cross_user;
     $("optRequireSeccomp").checked = config.require_seccomp;
     if ($("optHideCgroup")) $("optHideCgroup").checked = config.hide_cgroup;
+    if ($("optHideData")) $("optHideData").checked = config.hide_data;
     $("optAutoAllowSystem").checked = config.auto_allow_system;
     if ($("optHmaAutoSync")) $("optHmaAutoSync").checked = !!config.hma_auto_sync;
 
@@ -1123,7 +1138,7 @@
         backend: "raw",
         mode: 1,
         caller_mode: 0,
-        flags: 55,
+        flags: 119,
         profiles: 0,
         enabled: true,
         filter_isolated: true,
@@ -1132,7 +1147,10 @@
         require_seccomp: true,
         hide_cgroup: true,
         cgroup_active: true,
-        cgroup_hits: 0
+        cgroup_hits: 0,
+        hide_data: true,
+        data_active: true,
+        data_hits: 0
       },
       counts: { hide: 2, allow: 5, scope: 0, exempt: 0 }
     };
@@ -1297,6 +1315,7 @@
     bindToggle("optHideCrossUser", "hide_cross_user");
     bindToggle("optRequireSeccomp", "require_seccomp");
     if ($("optHideCgroup")) bindToggle("optHideCgroup", "hide_cgroup");
+    if ($("optHideData")) bindToggle("optHideData", "hide_data");
     bindToggle("optAutoAllowSystem", "auto_allow_system");
     if ($("optHmaAutoSync")) {
       $("optHmaAutoSync").addEventListener("change", (e) => {
