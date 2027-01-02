@@ -1,3 +1,29 @@
+## v0.3.1 (versionCode 17)
+
+### 中文说明
+> **升级提示**：本次将内置共享内核底座升级至 **[KShunt](https://github.com/Afefegeb/KShunt) `v2.0.0`**（`ABI v4 / build 200`）。由于软重启不会替换内存中的内核模块，更新后请执行**完整重启（硬重启）**以激活全部修复。
+
+- **修复 ThinLTO 内核下 `/data` 父目录 `st_nlink`/`st_size`/`st_blocks` 对齐被内联绕过的问题**：
+  - 升级内置底座至 **`KShunt v2.0.0`**，在 `KSH_VFS_GETATTR` 内自动探测并启用 `vfs_statx + security_inode_getattr` 兜底（覆盖 Clang ThinLTO 将 `vfs_getattr` 内联进 `vfs_statx` 的 GKI 内核，如 `android13-5.15`），让 `stat("/data/app")`、`/data/user/<n>`、`/data/user_de/<n>`（以及搭配 `FuseVeil` 时的 `/storage/emulated/0`）元数据缩减真正生效。
+- **修复 ThinLTO 内核下 `open()` 打开隐藏包内文件仍漏出 `-EACCES` 的问题**：
+  - 接入 `KShunt v2.0.0` 通用动态符号链 `ksh_api_chain_register()`（`priority = 20`），与 `FuseVeil`（`priority = 10`）零冲突共享 `do_sys_openat2` / `do_sys_open`，即使 `do_filp_open` 被内联进 `do_sys_openat2`，仍将隐藏 `cgroup` / `/data` 包路径的 `-EACCES`/`-EPERM` 等存在性错误统一洗为 `-ENOENT`。
+- **底层隐蔽性与稳定性加固**：
+  - 错误路径读取用户态路径全部切换为 `ksh_strncpy_from_user_nofault()`，绝不触发懒分配匿名探针页缺页（保住 `mincore() == 0`）；
+  - 依托 `KShunt v2.0.0` 64 槽 Veneer 池、动态扩容链与 Split Pre/Post `inflight` 延迟回收机制，彻底消除高通 `port-bridge` / FIFO 等阻塞型 `open()` 导致的热卸载卡死风险。
+- **修复 WebUI `/data` 开关描述文字在窄屏下超出卡片边框的问题**。
+
+### English
+> **Upgrade Note**: This release upgrades the bundled shared kernel hub to **[KShunt](https://github.com/Afefegeb/KShunt) `v2.0.0`** (`ABI v4 / build 200`). Because a soft reboot does not unload kernel modules in RAM, please perform a **full reboot (hard reboot)** after updating.
+
+- **Fix ThinLTO bypass on `/data` parent directory `st_nlink`/`st_size`/`st_blocks` alignment**:
+  - Upgrades bundled hub to **`KShunt v2.0.0`**, whose `KSH_VFS_GETATTR` automatically falls back to `vfs_statx + security_inode_getattr` when Clang ThinLTO inlines `vfs_getattr` into `vfs_statx` (e.g. `android13-5.15`), restoring metadata alignment on `/data/app`, `/data/user/<n>`, `/data/user_de/<n>` (and `FuseVeil`'s `/storage/emulated/0`).
+- **Fix `-EACCES` leak on `open()` of hidden package subpaths on ThinLTO kernels**:
+  - Registers a post-only error-oracle handler on `do_sys_openat2` / `do_sys_open` via `KShunt v2.0.0`'s generic `ksh_api_chain_register()` (`priority = 20`, coexisting conflict-free with `FuseVeil` at `priority = 10`), masking `-EACCES`/`-EPERM` errors to `-ENOENT` even when `do_filp_open` is inlined.
+- **Stealth & stability hardening**:
+  - Switches all error-path user-pointer reads to `ksh_strncpy_from_user_nofault()` so lazy-allocated detector probe pages are never faulted into RAM (`mincore() == 0`);
+  - Gains `KShunt v2.0.0`'s 64-slot veneer pool, dynamically scaled chains, and split pre/post `inflight` deferred reclaim to prevent hot-`rmmod` hangs on long-blocking `open()` calls.
+- **Fix WebUI `/data` toggle description text overflowing card bounds on narrow screens**.
+
 ## v0.3.0 (versionCode 16)
 
 ### 中文说明
