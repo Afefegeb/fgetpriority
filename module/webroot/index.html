@@ -206,7 +206,7 @@
           <div class="toggle-row">
             <div class="toggle-info">
               <div class="toggle-title" data-i18n="opt_data_title">隐藏 /data 包目录与父目录元数据对齐</div>
-              <div class="toggle-desc" data-i18n="opt_data_desc">默认开启（GKI）：无侵入对齐 /data/app、/data/user/&lt;n&gt;、/data/user_de/&lt;n&gt;、/data/misc/profiles/* 的 st_nlink/st_size/st_blocks，并将隐藏包目录的 Native 探测（-EACCES）统一洗为 -ENOENT</div>
+              <div class="toggle-desc" data-i18n="opt_data_desc">默认开启（GKI）：无侵入对齐 /data/app、/data/user、/data/user_de 的目录计数与大小，并将隐藏包目录的 Native 探测（-EACCES）统一洗为 -ENOENT</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="optHideData" checked />
